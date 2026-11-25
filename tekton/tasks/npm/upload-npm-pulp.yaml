@@ -11,13 +11,22 @@ spec:
     (or COMPLIANCE_IMAGE_PREFIX) is set, signs adjacent .tgz with cosign
     (generate-and-sign-npm-attestations), pushes attestation OCI to Quay, and
     sets lw.oci_registry_base / lw.attestation_oci_digest /
-    lw.attestation_predicate_type.     Idempotent: skips packages already present
-    with matching sha256. Same name/version with different content fails unless
-    ALLOW_CONTENT_REPLACE=true (then remove → destroy holding versions →
-    orphan-cleanup that content href → re-upload). On skip, still applies
-    compliance and attestation labels so reruns can attach metadata. Requires
-    at least one .tgz under FILES_DIR. Business logic runs as npm-release-upload
-    in the slan-cuan image.
+    lw.attestation_predicate_type. A matching
+    application/vnd.cyclonedx+json referrer on the snapshot image is signed
+    with the same cosign key/KMS path as package attestations, pushed to the
+    same Quay prefix, and recorded as lw.sbom_oci_digest /
+    lw.sbom_artifact_type / lw.sbom_attestation_oci_digest /
+    lw.sbom_attestation_predicate_type. A matching CycloneDX referrer is
+    required (fail closed). SBOM_REPOSITORY_URL is required with the
+    prefix and must match the CycloneDX purl repository_url qualifier
+    exactly (fail on mismatch). Idempotent:
+    skips packages already present with matching sha256. Same name/version
+    with different content fails unless ALLOW_CONTENT_REPLACE=true (then
+    remove → destroy holding versions → orphan-cleanup that content href →
+    re-upload). On skip, still applies compliance, attestation, and SBOM
+    labels so reruns can attach metadata. Requires at least one .tgz under
+    FILES_DIR. Business logic runs as npm-release-upload in the slan-cuan
+    image.
   params:
     - name: SERVICE_ACCOUNT_SECRET_NAME
       type: string
@@ -35,6 +44,16 @@ spec:
       type: string
       description: When true, fail if signing material or .att files are missing
       default: "false"
+    - name: SBOM_REPOSITORY_URL
+      type: string
+      description: >
+        Customer-facing distribution URL stamped into the CycloneDX purl
+        repository_url at build time. Required when
+        ATTESTATION_IMAGE_PREFIX or COMPLIANCE_IMAGE_PREFIX is set; the
+        purl qualifier must match exactly (trailing slash normalized).
+        Example:
+        https://packages.redhat.com/lightwell/javascript/validated/
+      default: ""
     - name: ALLOW_CONTENT_REPLACE
       type: string
       description: >
@@ -157,6 +176,8 @@ spec:
         value: $(params.ATTESTATION_IMAGE_PREFIX)
       - name: REQUIRE_ATTESTATIONS
         value: $(params.REQUIRE_ATTESTATIONS)
+      - name: SBOM_REPOSITORY_URL
+        value: $(params.SBOM_REPOSITORY_URL)
       - name: ALLOW_CONTENT_REPLACE
         value: $(params.ALLOW_CONTENT_REPLACE)
       - name: FILES_DIR

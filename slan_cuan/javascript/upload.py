@@ -23,6 +23,7 @@ from slan_cuan.javascript.closure_model import (
     node_key,
 )
 from slan_cuan.javascript.metadata import read_package_metadata
+from slan_cuan.javascript.sbom import publish_sbom
 from slan_cuan.models import GlobalContext
 from slan_cuan.oci import OrasError
 from slan_cuan.pulp import FILE_REPO_API_PATH_TEMPLATE, PulpConfig, PulpError
@@ -303,6 +304,65 @@ def _publish_attestation_if_present(
     return True
 
 
+def _publish_sbom_if_configured(
+    client: PulpNpmClient,
+    tgz_path: Path,
+    content_href: str,
+    name: str,
+    version: str,
+    *,
+    sbom_prefix: str,
+    images_txt: Path,
+    sbom_cache_dir: Path,
+    sbom_repository_url: str | None,
+    cosign_key_path: Path | None,
+    cosign_secret_dir: Path,
+    build_type: str,
+    builder_id: str,
+    release_time: str | None,
+    verbose: bool,
+) -> bool:
+    """Publish CycloneDX SBOM when a compliance/attestation prefix is set.
+
+    Port of npm-pulp-upload's ``publish_sbom_if_present``: with no prefix
+    this is a no-op. With a prefix, a matching CycloneDX referrer and
+    ``sbom_repository_url`` are required (fail closed).
+    """
+    if not sbom_prefix:
+        return True
+    if not sbom_repository_url:
+        click.echo(
+            f"ERROR: failed to publish SBOM for {tgz_path}: "
+            "--sbom-repository-url is required when an OCI prefix is set"
+        )
+        return False
+
+    try:
+        publish_sbom(
+            client,
+            tgz_path,
+            content_href,
+            name=name,
+            version=version,
+            sbom_image_prefix=sbom_prefix,
+            images_txt=images_txt,
+            cosign_key_path=cosign_key_path,
+            cosign_secret_dir=cosign_secret_dir,
+            predicate_type=DEFAULT_ATTESTATION_PREDICATE_TYPE,
+            build_type=build_type,
+            builder_id=builder_id,
+            release_time=release_time,
+            repository_url=sbom_repository_url,
+            cache_dir=sbom_cache_dir,
+            verbose=verbose,
+        )
+    except (PulpError, OrasError, click.ClickException) as e:
+        msg = e.message if isinstance(e, click.ClickException) else str(e)
+        click.echo(f"ERROR: failed to publish SBOM for {tgz_path}: {msg}")
+        return False
+    return True
+
+
 def _process_one(
     client: PulpNpmClient,
     config: PulpConfig,
@@ -313,9 +373,17 @@ def _process_one(
     allow_content_replace: bool,
     attestation_prefix: str | None,
     require_attestations: bool,
+    images_txt: Path,
+    sbom_cache_dir: Path,
+    sbom_repository_url: str | None,
+    cosign_key_path: Path | None,
+    cosign_secret_dir: Path,
+    build_type: str,
+    builder_id: str,
+    release_time: str | None,
     verbose: bool,
 ) -> str:
-    """Process one .tgz: exists-check, skip/replace/upload, attestation, sidecar.
+    """Process one .tgz: exists-check, skip/replace/upload, attestation, SBOM.
 
     Returns "uploaded", "skipped", or "failed". Never raises — every error
     path is caught here so one bad file never aborts the batch. The catch
@@ -335,6 +403,14 @@ def _process_one(
             allow_content_replace=allow_content_replace,
             attestation_prefix=attestation_prefix,
             require_attestations=require_attestations,
+            images_txt=images_txt,
+            sbom_cache_dir=sbom_cache_dir,
+            sbom_repository_url=sbom_repository_url,
+            cosign_key_path=cosign_key_path,
+            cosign_secret_dir=cosign_secret_dir,
+            build_type=build_type,
+            builder_id=builder_id,
+            release_time=release_time,
             verbose=verbose,
         )
     except click.ClickException as e:
@@ -357,6 +433,14 @@ def _process_one_inner(
     allow_content_replace: bool,
     attestation_prefix: str | None,
     require_attestations: bool,
+    images_txt: Path,
+    sbom_cache_dir: Path,
+    sbom_repository_url: str | None,
+    cosign_key_path: Path | None,
+    cosign_secret_dir: Path,
+    build_type: str,
+    builder_id: str,
+    release_time: str | None,
     verbose: bool,
 ) -> str:
     name, version = read_package_metadata(tgz_path)
@@ -365,6 +449,41 @@ def _process_one_inner(
     click.echo(f"Checking if {name}@{version} ({tgz_path}) exists in Pulp...")
     repo_href, version_href = _resolve_repository(client, config, pulp_repository)
     existing = client.find_by_name_version(name, version, version_href)
+
+    def _after_content(content_href: str) -> bool:
+        if not _publish_attestation_if_present(
+            client,
+            tgz_path,
+            content_href,
+            name,
+            version,
+            attestation_prefix=attestation_prefix or "",
+            require_attestations=require_attestations,
+            verbose=verbose,
+        ):
+            return False
+        if not _publish_sbom_if_configured(
+            client,
+            tgz_path,
+            content_href,
+            name,
+            version,
+            sbom_prefix=attestation_prefix or "",
+            images_txt=images_txt,
+            sbom_cache_dir=sbom_cache_dir,
+            sbom_repository_url=sbom_repository_url,
+            cosign_key_path=cosign_key_path,
+            cosign_secret_dir=cosign_secret_dir,
+            build_type=build_type,
+            builder_id=builder_id,
+            release_time=release_time,
+            verbose=verbose,
+        ):
+            return False
+        _upload_sidecar_best_effort(
+            client, file_repo_href, _sidecar_path(tgz_path), name, version
+        )
+        return True
 
     if existing is not None:
         content_href = existing.get("pulp_href")
@@ -394,20 +513,8 @@ def _process_one_inner(
                 _apply_compliance_label_sticky(
                     client, content_href, name, version, compliance_level
                 )
-            if not _publish_attestation_if_present(
-                client,
-                tgz_path,
-                content_href,
-                name,
-                version,
-                attestation_prefix=attestation_prefix or "",
-                require_attestations=require_attestations,
-                verbose=verbose,
-            ):
+            if not _after_content(content_href):
                 return "failed"
-            _upload_sidecar_best_effort(
-                client, file_repo_href, _sidecar_path(tgz_path), name, version
-            )
             return "skipped"
 
         if not allow_content_replace:
@@ -425,21 +532,8 @@ def _process_one_inner(
     client.modify_repository(repo_href, [content_unit.pulp_href])
     click.echo(f"Uploaded {tgz_path} -> {content_unit.pulp_href}")
 
-    if not _publish_attestation_if_present(
-        client,
-        tgz_path,
-        content_unit.pulp_href,
-        name,
-        version,
-        attestation_prefix=attestation_prefix or "",
-        require_attestations=require_attestations,
-        verbose=verbose,
-    ):
+    if not _after_content(content_unit.pulp_href):
         return "failed"
-
-    _upload_sidecar_best_effort(
-        client, file_repo_href, _sidecar_path(tgz_path), name, version
-    )
     return "uploaded"
 
 
@@ -450,6 +544,7 @@ def _print_dry_run(
     pulp_repository: str,
     pulp_file_repository: str | None,
     attestation_prefix: str | None,
+    sbom_repository_url: str | None,
     allow_content_replace: bool,
 ) -> None:
     """Describe what ``upload`` would do, without signing or any I/O."""
@@ -470,6 +565,12 @@ def _print_dry_run(
             click.echo(
                 f"Would sign {tgz_path} and publish its attestation under "
                 f"{attestation_prefix}"
+            )
+            repo = sbom_repository_url or "<missing --sbom-repository-url>"
+            click.echo(
+                f"Would discover, sign, and publish CycloneDX SBOM under "
+                f"{attestation_prefix} (SBOM required; "
+                f"repository_url={repo})"
             )
     if allow_content_replace:
         click.echo(
@@ -618,6 +719,17 @@ def _print_summary(
     help="Fallback OCI repo prefix for attestation publish (see above).",
 )
 @click.option(
+    "--sbom-repository-url",
+    type=str,
+    default=None,
+    help=(
+        "Customer-facing distribution URL. Required when an OCI prefix is "
+        "set: the CycloneDX purl repository_url qualifier must match "
+        "exactly (fail closed). A matching CycloneDX referrer is also "
+        "required whenever an OCI prefix is set."
+    ),
+)
+@click.option(
     "--require-attestations",
     is_flag=True,
     default=False,
@@ -681,6 +793,7 @@ def upload(
     allow_content_replace: bool,
     attestation_image_prefix: str | None,
     compliance_image_prefix: str | None,
+    sbom_repository_url: str | None,
     require_attestations: bool,
     cosign_key_path: Path | None,
     cosign_secret_dir: Path,
@@ -696,6 +809,9 @@ def upload(
     attestation_prefix = (
         attestation_image_prefix or compliance_image_prefix or ""
     ).strip() or None
+    sbom_repository_url = (
+        sbom_repository_url.strip() or None if sbom_repository_url else None
+    )
 
     if not attestation_prefix and require_attestations:
         raise click.ClickException(
@@ -703,10 +819,19 @@ def upload(
             "--attestation-image-prefix nor --compliance-image-prefix was "
             "provided"
         )
+    if attestation_prefix and not sbom_repository_url:
+        raise click.ClickException(
+            "--sbom-repository-url is required when "
+            "--attestation-image-prefix or --compliance-image-prefix is set"
+        )
 
     tgz_files = sorted(files_dir.rglob("*.tgz"))
     if not tgz_files:
         raise click.ClickException(f"No .tgz packages under {files_dir}")
+
+    images_txt = files_dir.parent / "images.txt"
+    # Under files_dir like bash; upload only globs *.tgz so cache is ignored.
+    sbom_cache_dir = files_dir / ".sbom-cache"
 
     if ctx.dry_run:
         # Side-effect-free preview, matching extract's dry-run convention:
@@ -717,6 +842,7 @@ def upload(
             pulp_repository=pulp_repository,
             pulp_file_repository=pulp_file_repository,
             attestation_prefix=attestation_prefix,
+            sbom_repository_url=sbom_repository_url,
             allow_content_replace=allow_content_replace,
         )
         return
@@ -775,6 +901,14 @@ def upload(
                 allow_content_replace=allow_content_replace,
                 attestation_prefix=attestation_prefix,
                 require_attestations=require_attestations,
+                images_txt=images_txt,
+                sbom_cache_dir=sbom_cache_dir,
+                sbom_repository_url=sbom_repository_url,
+                cosign_key_path=cosign_key_path,
+                cosign_secret_dir=cosign_secret_dir,
+                build_type=build_type,
+                builder_id=builder_id,
+                release_time=release_time,
                 verbose=ctx.verbose,
             )
             {"uploaded": uploaded, "skipped": skipped, "failed": failed}[

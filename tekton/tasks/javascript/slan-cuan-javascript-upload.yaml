@@ -23,13 +23,17 @@ spec:
     - Signs it and publishes the signed attestation to an OCI registry,
       then records the attestation's location on the Pulp package. This
       only happens when an attestation image prefix is configured.
+    - When an OCI prefix is set, discovers the matching CycloneDX SBOM
+      referrer from the snapshot image (images.txt), signs it, republishes
+      it under the compliance prefix, and labels the Pulp package. A matching
+      referrer and SBOM_REPOSITORY_URL are required (fail closed).
 
     If Pulp already has the same name and version with different content,
     the upload fails. Set ALLOW_CONTENT_REPLACE to true to overwrite the
     existing package instead.
 
-    Skipped packages still get their compliance and attestation labels
-    updated, so a re-run can fill in metadata that was missing.
+    Skipped packages still get their compliance, attestation, and SBOM
+    labels updated, so a re-run can fill in metadata that was missing.
 
     The Task fails if the input directory contains no .tgz files.
     It runs `slan-cuan javascript upload`.
@@ -104,6 +108,13 @@ spec:
       description: >
         Optional override for attestation OCI repo. Defaults to
         COMPLIANCE_IMAGE_PREFIX when empty.
+      default: ""
+    - name: SBOM_REPOSITORY_URL
+      type: string
+      description: >
+        Customer-facing distribution URL. Required when an OCI prefix is
+        set; the CycloneDX purl repository_url qualifier must match
+        exactly (trailing slash normalized).
       default: ""
     - name: INSECURE
       type: string
@@ -261,6 +272,8 @@ spec:
           value: $(params.COMPLIANCE_IMAGE_PREFIX)
         - name: SLAN_CUAN_JAVASCRIPT_UPLOAD_ATTESTATION_IMAGE_PREFIX
           value: $(params.ATTESTATION_IMAGE_PREFIX)
+        - name: SLAN_CUAN_JAVASCRIPT_UPLOAD_SBOM_REPOSITORY_URL
+          value: $(params.SBOM_REPOSITORY_URL)
         - name: SLAN_CUAN_JAVASCRIPT_UPLOAD_REQUIRE_ATTESTATIONS
           value: $(params.REQUIRE_ATTESTATIONS)
         - name: SLAN_CUAN_JAVASCRIPT_UPLOAD_ALLOW_CONTENT_REPLACE

@@ -1,0 +1,503 @@
+#!/usr/bin/env bash
+# Push a CycloneDX SBOM referrer to Quay and set Pulp labels.
+#
+# The build attaches application/vnd.cyclonedx+json to the snapshot image.
+# Extract records that image in images.txt. This script discovers the referrer
+# whose metadata.component matches the package, pushes it to the compliance
+# Quay prefix, and records where it landed.
+#
+# Trust boundary: only the Lightwell validated/remediated build pipeline may
+# write CycloneDX referrers on those snapshot images. Release republishes the
+# matching referrer under the compliance prefix and signs it with the same
+# cosign key/KMS path as package attestations (attest-blob → DSSE). Matching
+# checks bomFormat, name, version, and the package purl base. SBOM_REPOSITORY_URL
+# is required: the purl repository_url qualifier must match exactly
+# (URI-decoded, trailing slash normalized). An identity match with the wrong
+# repository_url fails closed (stage must not publish into prod).
+#
+# A matching CycloneDX referrer is required whenever this script runs (SBOM
+# publish is not optional once the OCI prefix is set by the upload caller).
+# Missing SBOM_REPOSITORY_URL, missing images.txt, no identity match,
+# discover/pull failures, unexpected discover JSON shapes, multiple matches,
+# repository_url mismatch, missing oras/select-oci-auth/cosign, and missing
+# signing material all fail.
+#
+# Public Pulp label contract (client builds {base}@{digest}):
+#   lw.oci_registry_base
+#   lw.sbom_oci_digest
+#   lw.sbom_artifact_type
+#   lw.sbom_attestation_oci_digest
+#   lw.sbom_attestation_predicate_type
+#
+# Env:
+#   SBOM_IMAGE_PREFIX          Quay repo for the SBOM OCI (required)
+#                              falls back to ATTESTATION_IMAGE_PREFIX then
+#                              COMPLIANCE_IMAGE_PREFIX
+#   IMAGES_TXT                 Digest-pinned snapshot images. Default:
+#                              $(dirname "$FILES_DIR")/images.txt
+#   SBOM_CACHE_DIR             Reused across packages in one upload
+#   OCI_REGISTRY_BASE          Value for lw.oci_registry_base (default: strip
+#                              tag/digest from SBOM_IMAGE_PREFIX)
+#   SBOM_ARTIFACT_TYPE         oras --artifact-type for the CycloneDX JSON
+#                              (default application/vnd.cyclonedx+json)
+#   SBOM_ATTESTATION_ARTIFACT_TYPE  oras --artifact-type for the DSSE
+#                              (default application/vnd.in-toto.dsse+json)
+#   SBOM_REPOSITORY_URL        Customer-facing distribution URL (required).
+#                              The CycloneDX purl repository_url qualifier
+#                              must match exactly (fail on mismatch)
+#   COSIGN_SECRET_DIR          Cosign material (default /etc/cosign-secret)
+#   COSIGN_KEY_PATH            Optional keyfile override
+#   ATTESTATION_PREDICATE_TYPE Cosign --type= (shared with package attestations)
+#   ORAS_OPTIONS               Extra oras flags for the push
+#   PULP_BASE_URL              Required for set_label
+#
+# Usage:
+#   npm-sbom-publish <tgz-path> <content-href> <name> <version>
+set -euo pipefail
+
+_SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+if [[ -f "${_SCRIPT_DIR}/npm-common.sh" ]]; then
+  # shellcheck disable=SC1091
+  source "${_SCRIPT_DIR}/npm-common.sh"
+else
+  # shellcheck disable=SC1091
+  source "$(command -v npm-common.sh)"
+fi
+
+TGZ_PATH="${1:?tgz path required}"
+CONTENT_HREF="${2:?content href required}"
+PKG_NAME="${3:?package name required}"
+PKG_VERSION="${4:?package version required}"
+
+SBOM_IMAGE_PREFIX="${SBOM_IMAGE_PREFIX:-${ATTESTATION_IMAGE_PREFIX:-${COMPLIANCE_IMAGE_PREFIX:-}}}"
+if [[ -z "${SBOM_IMAGE_PREFIX}" ]]; then
+  echo "ERROR: SBOM_IMAGE_PREFIX (or COMPLIANCE_IMAGE_PREFIX) required" >&2
+  exit 1
+fi
+if [[ -z "${SBOM_REPOSITORY_URL:-}" ]]; then
+  echo "ERROR: SBOM_REPOSITORY_URL required" >&2
+  exit 1
+fi
+
+if ! command -v oras >/dev/null 2>&1; then
+  echo "ERROR: oras not found on PATH" >&2
+  exit 1
+fi
+if ! command -v select-oci-auth >/dev/null 2>&1; then
+  echo "ERROR: select-oci-auth not found on PATH" >&2
+  exit 1
+fi
+
+SBOM_ARTIFACT_TYPE="${SBOM_ARTIFACT_TYPE:-application/vnd.cyclonedx+json}"
+SBOM_ATTESTATION_ARTIFACT_TYPE="${SBOM_ATTESTATION_ARTIFACT_TYPE:-application/vnd.in-toto.dsse+json}"
+SBOM_ATTESTATION_PREDICATE_TYPE="${ATTESTATION_PREDICATE_TYPE:-${DEFAULT_ATTESTATION_PREDICATE_TYPE}}"
+CURL_RETRY="${CURL_RETRY:-3}"
+CURL_MAX_TIME_QUERY_SECONDS="${CURL_MAX_TIME_QUERY_SECONDS:-30}"
+MAX_SBOM_BYTES="${MAX_SBOM_BYTES:-16777216}"
+OCI_REGISTRY_BASE_LABEL="lw.oci_registry_base"
+SBOM_DIGEST_LABEL="lw.sbom_oci_digest"
+SBOM_ARTIFACT_TYPE_LABEL="lw.sbom_artifact_type"
+SBOM_ATTESTATION_DIGEST_LABEL="lw.sbom_attestation_oci_digest"
+SBOM_ATTESTATION_PREDICATE_LABEL="lw.sbom_attestation_predicate_type"
+ORAS_DIGEST_LINE_RE='^Digest:[[:space:]]*(sha256:[a-f0-9]{64})[[:space:]]*$'
+
+if ! command -v cosign >/dev/null 2>&1; then
+  echo "ERROR: cosign not found on PATH (expected in the release image)" >&2
+  exit 1
+fi
+if ! resolve_npm_cosign_sign_mode; then
+  echo "ERROR: no cosign signing material at ${COSIGN_KEY_PATH:-${COSIGN_SECRET_DIR:-/etc/cosign-secret}/cosign.key} or ${COSIGN_SECRET_DIR:-/etc/cosign-secret}/SIGN_KEY" >&2
+  exit 1
+fi
+
+# Package URL base (no qualifiers), matching npm-builder npm_sbom_purl.
+expected_purl_base() {
+  if [[ "${PKG_NAME}" == @*/* ]]; then
+    printf 'pkg:npm/%%40%s@%s' "${PKG_NAME#@}" "${PKG_VERSION}"
+  else
+    printf 'pkg:npm/%s@%s' "${PKG_NAME}" "${PKG_VERSION}"
+  fi
+}
+
+normalize_repository_url() {
+  # Strip trailing slashes so stage/prod URLs compare stably.
+  local url="$1"
+  printf '%s' "${url%"${url##*[!/]}"}"
+}
+
+if [[ -z "${IMAGES_TXT:-}" && -n "${FILES_DIR:-}" ]]; then
+  IMAGES_TXT="$(dirname "${FILES_DIR}")/images.txt"
+fi
+
+if [[ -z "${IMAGES_TXT:-}" || ! -s "${IMAGES_TXT}" ]]; then
+  echo "ERROR: no snapshot image list for ${PKG_NAME}@${PKG_VERSION} (CycloneDX SBOM required)" >&2
+  exit 1
+fi
+
+# sha256:dead → sha256_dead, matching npm-extract-artifacts directory names.
+digest_dir_name() {
+  local digest="$1"
+  printf '%s' "${digest//[:\/]/_}"
+}
+
+image_for_tarball() {
+  local file="$1"
+  local dir base want image img_digest
+  dir="$(dirname "${file}")"
+  while [[ "${dir}" != "/" && "${dir}" != "." && -n "${dir}" ]]; do
+    base="$(basename "${dir}")"
+    if [[ "${base}" =~ ^sha256_[0-9a-fA-F]{64}$ ]]; then
+      want="sha256:${base#sha256_}"
+      want="$(printf '%s' "${want}" | tr '[:upper:]' '[:lower:]')"
+      while IFS= read -r image || [[ -n "${image}" ]]; do
+        [[ -n "${image}" ]] || continue
+        img_digest="$(printf '%s' "${image##*@}" | tr '[:upper:]' '[:lower:]')"
+        if [[ "${img_digest}" == "${want}" ]]; then
+          printf '%s' "${image}"
+          return 0
+        fi
+      done < "${IMAGES_TXT}"
+      return 0
+    fi
+    dir="$(dirname "${dir}")"
+  done
+}
+
+snapshot_auth_file() {
+  local image="$1"
+  local auth_json dest
+  auth_json="$(select-oci-auth "${image}")"
+  if ! jq -e '.auths | length > 0' >/dev/null <<<"${auth_json}"; then
+    echo "WARNING: select-oci-auth returned no credentials for ${image}; discover/pull may fail" >&2
+    return 0
+  fi
+  dest="$(mktemp)"
+  printf '%s\n' "${auth_json}" > "${dest}"
+  printf '%s' "${dest}"
+}
+
+# oras 1.2 emits {"manifests":[...]}; newer oras emits subject + {"referrers":[...]}.
+# Prefer referrers when present. Missing both keys is a hard error (do not skip).
+discover_referrer_rows() {
+  local discovered="$1"
+  if ! jq -e 'type == "object" and (has("referrers") or has("manifests"))' \
+    >/dev/null <<<"${discovered}"; then
+    echo "ERROR: oras discover JSON missing referrers/manifests array" >&2
+    return 1
+  fi
+  jq -r '
+    (if has("referrers") then .referrers else .manifests end) as $rows
+    | ($rows // [])
+    | .[]
+    | [(.reference // ""), (.digest // ""), (.artifactType // "")]
+    | @tsv
+  ' <<<"${discovered}"
+}
+
+discover_referrers() {
+  local image="$1"
+  local cache_key dest authfile
+  cache_key="$(digest_dir_name "${image##*@}")"
+  dest="${SBOM_CACHE_DIR}/discover/${cache_key}.json"
+  if [[ -f "${dest}" ]]; then
+    cat "${dest}"
+    return 0
+  fi
+  mkdir -p "${SBOM_CACHE_DIR}/discover"
+  authfile="$(snapshot_auth_file "${image}")"
+  local discover_cmd=(oras discover)
+  if [[ -n "${authfile}" ]]; then
+    discover_cmd+=(--registry-config "${authfile}")
+  fi
+  discover_cmd+=("${image}"
+    --artifact-type "${SBOM_ARTIFACT_TYPE}"
+    --format json)
+  if ! "${discover_cmd[@]}" > "${dest}"; then
+    rm -f "${dest}" "${authfile}"
+    echo "ERROR: oras discover failed for ${image}" >&2
+    return 1
+  fi
+  rm -f "${authfile}"
+  cat "${dest}"
+}
+
+pull_referrer() {
+  local image="$1"
+  local reference="$2"
+  local digest="$3"
+  local repo dest authfile
+  repo="${image%@*}"
+  if [[ -z "${reference}" ]]; then
+    reference="${repo}@${digest}"
+  fi
+  dest="${SBOM_CACHE_DIR}/pull/$(digest_dir_name "${digest}")"
+  if [[ -d "${dest}" ]]; then
+    printf '%s' "${dest}"
+    return 0
+  fi
+  mkdir -p "${dest}"
+  authfile="$(snapshot_auth_file "${image}")"
+  local pull_cmd=(oras pull)
+  if [[ -n "${authfile}" ]]; then
+    pull_cmd+=(--registry-config "${authfile}")
+  fi
+  pull_cmd+=("${reference}" -o "${dest}")
+  # oras writes progress to stdout; keep that off the path we return.
+  if ! "${pull_cmd[@]}" >&2; then
+    rm -rf "${dest}"
+    rm -f "${authfile}"
+    echo "ERROR: oras pull failed for ${reference}" >&2
+    return 1
+  fi
+  rm -f "${authfile}"
+  printf '%s' "${dest}"
+}
+
+# Identity only (name / version / purl base). Returns 0 on match.
+cdx_identity_matches() {
+  local doc="$1"
+  local size base_purl
+  size="$(wc -c < "${doc}" | tr -d ' ')"
+  if [[ -z "${size}" || "${size}" -eq 0 || "${size}" -gt "${MAX_SBOM_BYTES}" ]]; then
+    return 1
+  fi
+  base_purl="$(expected_purl_base)"
+  jq -e --arg name "${PKG_NAME}" --arg version "${PKG_VERSION}" \
+    --arg base_purl "${base_purl}" '
+    .bomFormat == "CycloneDX"
+    and (.metadata.component.name == $name)
+    and (.metadata.component.version == $version)
+    and ((.metadata.component.purl // "") | split("?")[0]) == $base_purl
+  ' "${doc}" >/dev/null 2>&1
+}
+
+# repository_url qualifier check. Returns 0 when the purl's repository_url
+# qualifier equals SBOM_REPOSITORY_URL exactly (URI-decoded, trailing slash
+# normalized). Substring matches are rejected. Caller requires the env var.
+cdx_repository_url_matches() {
+  local doc="$1"
+  local repo_url want got_enc got
+  repo_url="${SBOM_REPOSITORY_URL}"
+  want="$(normalize_repository_url "${repo_url}")"
+  got_enc="$(jq -r '
+    ((.metadata.component.purl // "") | split("?")[1] // "") as $q
+    | ($q | split("&")
+      | map(split("=")
+        | select(length >= 2 and .[0] == "repository_url")
+        | (.[1:] | join("=")))
+      | .[0] // empty)
+  ' "${doc}")"
+  if [[ -z "${got_enc}" ]]; then
+    return 1
+  fi
+  # jq has @uri (encode) but no decode filter; unquote like Python urllib.parse.
+  got="$(python3 -c 'import sys, urllib.parse; print(urllib.parse.unquote(sys.argv[1]))' \
+    "${got_enc}")"
+  got="$(normalize_repository_url "${got}")"
+  [[ "${got}" == "${want}" ]]
+}
+
+collect_matching_sboms() {
+  local image discovered reference digest artifact pull_dir doc hash seen_hashes
+  local -a images=()
+  MATCHED_SBOM=""
+  seen_hashes="|"
+
+  image="$(image_for_tarball "${TGZ_PATH}")"
+  if [[ -n "${image}" ]]; then
+    images=("${image}")
+  else
+    while IFS= read -r image || [[ -n "${image}" ]]; do
+      [[ -n "${image}" ]] || continue
+      images+=("${image}")
+    done < "${IMAGES_TXT}"
+  fi
+  if [[ ${#images[@]} -eq 0 ]]; then
+    return 0
+  fi
+
+  for image in "${images[@]}"; do
+    local rows=""
+    if ! discovered="$(discover_referrers "${image}")"; then
+      return 1
+    fi
+    # Capture rows first so a bad discover JSON shape fails closed instead of
+    # looking like an empty referrer list.
+    if ! rows="$(discover_referrer_rows "${discovered}")"; then
+      return 1
+    fi
+    while IFS=$'\t' read -r reference digest artifact || [[ -n "${reference}${digest}${artifact}" ]]; do
+      [[ -n "${digest}" || -n "${reference}" ]] || continue
+      if [[ -n "${artifact}" && "${artifact}" != "${SBOM_ARTIFACT_TYPE}" ]]; then
+        continue
+      fi
+      if [[ -z "${digest}" && "${reference}" == *"@"* ]]; then
+        digest="${reference##*@}"
+      fi
+      digest="$(normalize_digest "${digest}")"
+      if [[ -z "${digest}" || "${digest}" != sha256:* ]]; then
+        echo "ERROR: CycloneDX referrer on ${image} has no sha256 digest" >&2
+        return 1
+      fi
+      if ! pull_dir="$(pull_referrer "${image}" "${reference}" "${digest}")"; then
+        return 1
+      fi
+      while IFS= read -r -d '' doc; do
+        if ! cdx_identity_matches "${doc}"; then
+          continue
+        fi
+        if ! cdx_repository_url_matches "${doc}"; then
+          echo "ERROR: CycloneDX SBOM for ${PKG_NAME}@${PKG_VERSION} has repository_url mismatch (want ${SBOM_REPOSITORY_URL})" >&2
+          return 1
+        fi
+        if command -v sha256sum >/dev/null 2>&1; then
+          hash="$(sha256sum "${doc}" | awk '{print $1}')"
+        else
+          hash="$(shasum -a 256 "${doc}" | awk '{print $1}')"
+        fi
+        if [[ "${seen_hashes}" == *"|${hash}|"* ]]; then
+          continue
+        fi
+        seen_hashes="${seen_hashes}|${hash}|"
+        if [[ -n "${MATCHED_SBOM}" ]]; then
+          echo "ERROR: multiple CycloneDX SBOMs match ${PKG_NAME}@${PKG_VERSION}" >&2
+          return 1
+        fi
+        MATCHED_SBOM="${doc}"
+      done < <(find "${pull_dir}" -type f -print0)
+    done <<< "${rows}"
+  done
+}
+
+SBOM_CACHE_DIR="${SBOM_CACHE_DIR:-$(mktemp -d)}"
+mkdir -p "${SBOM_CACHE_DIR}"
+
+if ! collect_matching_sboms; then
+  exit 1
+fi
+if [[ -z "${MATCHED_SBOM}" ]]; then
+  echo "ERROR: no CycloneDX referrer for ${PKG_NAME}@${PKG_VERSION} (SBOM required)" >&2
+  exit 1
+fi
+
+OCI_REGISTRY_BASE="${OCI_REGISTRY_BASE:-$(normalize_oci_registry_base "${SBOM_IMAGE_PREFIX}")}"
+IMAGE_REF="${OCI_REGISTRY_BASE}:$(sbom_oci_tag "${PKG_NAME}" "${PKG_VERSION}")"
+ATT_IMAGE_REF="${OCI_REGISTRY_BASE}:$(sbom_attestation_oci_tag "${PKG_NAME}" "${PKG_VERSION}")"
+
+SBOM_ATT_FILE="${MATCHED_SBOM}.att"
+echo "Signing CycloneDX SBOM with cosign (${NPM_COSIGN_SIGN_MODE})"
+if ! npm_cosign_attest_blob "${MATCHED_SBOM}" "${SBOM_ATT_FILE}"; then
+  exit 1
+fi
+echo "Created DSSE SBOM attestation: ${SBOM_ATT_FILE}"
+
+# shellcheck disable=SC2086
+oras_cmd=(oras)
+if [[ -n "${ORAS_OPTIONS:-}" ]]; then
+  # Intentionally word-split ORAS_OPTIONS (same pattern as npm-attestation-publish).
+  # shellcheck disable=SC2206
+  oras_cmd=(oras ${ORAS_OPTIONS})
+fi
+
+resolve_oras_digest() {
+  local image_ref="$1"
+  local push_out="$2"
+  local digest="" line resolve_out
+  while IFS= read -r line; do
+    if [[ "${line}" =~ ${ORAS_DIGEST_LINE_RE} ]]; then
+      digest="$(normalize_digest "${BASH_REMATCH[1]}")"
+    fi
+  done <<< "${push_out}"
+  if [[ -z "${digest}" ]]; then
+    resolve_out="$("${oras_cmd[@]}" resolve "${image_ref}" 2>/dev/null || true)"
+    if [[ "${resolve_out}" == *"@"* ]]; then
+      digest="$(normalize_digest "${resolve_out##*@}")"
+    else
+      digest="$(normalize_digest "${resolve_out}")"
+    fi
+  fi
+  printf '%s' "${digest}"
+}
+
+SBOM_BASENAME="$(basename "${MATCHED_SBOM}")"
+SBOM_DIR="$(cd "$(dirname "${MATCHED_SBOM}")" && pwd)"
+echo "Pushing SBOM OCI ${IMAGE_REF} (${SBOM_BASENAME})"
+push_out="$(
+  cd "${SBOM_DIR}"
+  "${oras_cmd[@]}" push "${IMAGE_REF}" \
+    --artifact-type "${SBOM_ARTIFACT_TYPE}" \
+    --annotation "org.opencontainers.image.title=npm-package-sbom" \
+    --annotation "dev.lightwell.npm.name=${PKG_NAME}" \
+    --annotation "dev.lightwell.npm.version=${PKG_VERSION}" \
+    "${SBOM_BASENAME}:application/vnd.cyclonedx+json" \
+    2>&1
+)" || {
+  echo "ERROR: oras push failed for ${IMAGE_REF}" >&2
+  echo "${push_out}" >&2
+  exit 1
+}
+echo "${push_out}"
+
+DIGEST="$(resolve_oras_digest "${IMAGE_REF}" "${push_out}")"
+if [[ -z "${DIGEST}" || "${DIGEST}" != sha256:* ]]; then
+  echo "ERROR: could not resolve SBOM OCI digest for ${IMAGE_REF}" >&2
+  exit 1
+fi
+echo "  SBOM digest: ${DIGEST}"
+
+ATT_BASENAME="$(basename "${SBOM_ATT_FILE}")"
+echo "Pushing SBOM attestation OCI ${ATT_IMAGE_REF} (${ATT_BASENAME})"
+att_push_out="$(
+  cd "${SBOM_DIR}"
+  "${oras_cmd[@]}" push "${ATT_IMAGE_REF}" \
+    --artifact-type "${SBOM_ATTESTATION_ARTIFACT_TYPE}" \
+    --annotation "org.opencontainers.image.title=npm-package-sbom-attestation" \
+    --annotation "dev.lightwell.npm.name=${PKG_NAME}" \
+    --annotation "dev.lightwell.npm.version=${PKG_VERSION}" \
+    "${ATT_BASENAME}" \
+    2>&1
+)" || {
+  echo "ERROR: oras push failed for ${ATT_IMAGE_REF}" >&2
+  echo "${att_push_out}" >&2
+  exit 1
+}
+echo "${att_push_out}"
+
+ATT_DIGEST="$(resolve_oras_digest "${ATT_IMAGE_REF}" "${att_push_out}")"
+if [[ -z "${ATT_DIGEST}" || "${ATT_DIGEST}" != sha256:* ]]; then
+  echo "ERROR: could not resolve SBOM attestation OCI digest for ${ATT_IMAGE_REF}" >&2
+  exit 1
+fi
+echo "  SBOM attestation digest: ${ATT_DIGEST}"
+
+PULP_BASE_URL="${PULP_BASE_URL:?PULP_BASE_URL required}"
+SECRET_DIR="${SECRET_DIR:-/etc/service-account-secret}"
+PULP_USER="$(< "${SECRET_DIR}/username")"
+PULP_PASS="$(< "${SECRET_DIR}/password")"
+AUTH=(-u "${PULP_USER}:${PULP_PASS}")
+
+content_json="$(curl --fail-with-body --silent \
+  --retry "${CURL_RETRY}" \
+  --max-time "${CURL_MAX_TIME_QUERY_SECONDS}" \
+  "${AUTH[@]}" \
+  "${PULP_BASE_URL}${CONTENT_HREF}")" || {
+  echo "ERROR: failed to read Pulp content for labels: ${CONTENT_HREF}" >&2
+  exit 1
+}
+label_current() {
+  jq -r --arg k "$1" '.pulp_labels[$k] // empty' <<<"${content_json}"
+}
+
+pulp_set_label "${CONTENT_HREF}" "${OCI_REGISTRY_BASE_LABEL}" \
+  "${OCI_REGISTRY_BASE}" "$(label_current "${OCI_REGISTRY_BASE_LABEL}")"
+pulp_set_label "${CONTENT_HREF}" "${SBOM_DIGEST_LABEL}" \
+  "${DIGEST}" "$(label_current "${SBOM_DIGEST_LABEL}")"
+pulp_set_label "${CONTENT_HREF}" "${SBOM_ARTIFACT_TYPE_LABEL}" \
+  "${SBOM_ARTIFACT_TYPE}" "$(label_current "${SBOM_ARTIFACT_TYPE_LABEL}")"
+pulp_set_label "${CONTENT_HREF}" "${SBOM_ATTESTATION_DIGEST_LABEL}" \
+  "${ATT_DIGEST}" "$(label_current "${SBOM_ATTESTATION_DIGEST_LABEL}")"
+pulp_set_label "${CONTENT_HREF}" "${SBOM_ATTESTATION_PREDICATE_LABEL}" \
+  "${SBOM_ATTESTATION_PREDICATE_TYPE}" \
+  "$(label_current "${SBOM_ATTESTATION_PREDICATE_LABEL}")"
+
+echo "Published SBOM for ${PKG_NAME}@${PKG_VERSION} -> ${OCI_REGISTRY_BASE}@${DIGEST} (attestation ${ATT_DIGEST})"

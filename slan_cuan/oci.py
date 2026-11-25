@@ -301,6 +301,7 @@ def push(
     target_ref: str,
     *,
     artifact_type: str | None = None,
+    media_type: str | None = None,
     annotations: dict[str, str],
     auth_file: Path | None = None,
     verbose: bool = False,
@@ -312,6 +313,8 @@ def push(
         target_ref: OCI registry reference (e.g.,
                     registry/repo:tag or registry/repo@sha256:...)
         artifact_type: Optional artifact type for the OCI artifact
+        media_type: Optional layer media type appended as ``file:type``
+                    (oras ``FILE[:TYPE]`` syntax)
         annotations: Dictionary of key=value annotations for the artifact
                      (required, can be empty)
         auth_file: Optional path to registry auth file
@@ -325,7 +328,7 @@ def push(
 
     """
     # Build the command: oras push <target_ref> [--artifact-type <t>]
-    # --annotation k=v ... <path.name>
+    # --annotation k=v ... <path.name[:media_type]>
     cmd = ["oras", "push", target_ref]
 
     if artifact_type:
@@ -338,8 +341,11 @@ def push(
     if auth_file:
         cmd.extend(["--registry-config", str(auth_file)])
 
-    # Add bare filename, not full path
-    cmd.append(path.name)
+    # Add bare filename (optionally with layer media type), not full path
+    if media_type:
+        cmd.append(f"{path.name}:{media_type}")
+    else:
+        cmd.append(path.name)
 
     if verbose:
         print(f"Running: {' '.join(cmd)}")

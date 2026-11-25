@@ -69,6 +69,9 @@ class TestJavascriptExtractCommand:
             files_dir / ("sha256_" + "11" * 32),
             files_dir / ("sha256_" + "22" * 32),
         }
+        images_txt = files_dir.parent / "images.txt"
+        assert images_txt.is_file()
+        assert images_txt.read_text().splitlines() == [IMAGE_A, IMAGE_B]
 
     @patch(_FETCH)
     @patch(_PULL)
