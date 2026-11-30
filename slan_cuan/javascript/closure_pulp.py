@@ -96,7 +96,7 @@ def run_cas_rounds(
         time.sleep(_RETRY_BACKOFF_SECONDS * (attempt + 1))
 
 
-class _ContentGone(Exception):
+class ContentGone(Exception):
     """Internal signal: the content unit no longer resolves by href."""
 
 
@@ -179,18 +179,18 @@ def list_repo_packages(
             yield row
 
 
-def _read_pulp_labels(client: PulpNpmClient, content_href: str) -> dict[str, str]:
+def read_pulp_labels(client: PulpNpmClient, content_href: str) -> dict[str, str]:
     """Fetch current labels for a content unit.
 
     Raises:
-        _ContentGone: The content unit no longer resolves (HTTP 404).
+        ContentGone: The content unit no longer resolves (HTTP 404).
 
     """
     try:
         return client.get_labels(content_href)
     except PulpError as exc:
         if exc.status_code == 404:
-            raise _ContentGone from exc
+            raise ContentGone from exc
         raise
 
 
@@ -259,7 +259,7 @@ def _claim_compliance_digest(
     its internal check and its POST.
 
     Raises:
-        _ContentGone: Content vanished before/at the CAS write (HTTP 404).
+        ContentGone: Content vanished before/at the CAS write (HTTP 404).
         click.ClickException: Another writer's digest won the CAS race, or
             any other Pulp error writing the digest label.
 
@@ -274,7 +274,7 @@ def _claim_compliance_digest(
         )
     except PulpError as exc:
         if exc.status_code == 404:
-            raise _ContentGone from exc
+            raise ContentGone from exc
         raise click.ClickException(
             f"Pulp label CAS write failed for {key} "
             f"({COMPLIANCE_DIGEST_LABEL} -> {desired_digest}): {exc}"
@@ -283,7 +283,7 @@ def _claim_compliance_digest(
         f"Updated {key} Pulp label {COMPLIANCE_DIGEST_LABEL} -> {desired_digest}",
         err=True,
     )
-    labels = _read_pulp_labels(client, content_href)
+    labels = read_pulp_labels(client, content_href)
     _assert_digest_or_race(labels, desired_digest, key, "after digest write")
 
 
@@ -297,11 +297,11 @@ def _reread_holding_digest(
     """Re-read labels, requiring our digest is still held; return the level.
 
     Raises:
-        _ContentGone: Content vanished.
+        ContentGone: Content vanished.
         click.ClickException: Another writer's digest has replaced ours.
 
     """
-    labels = _read_pulp_labels(client, content_href)
+    labels = read_pulp_labels(client, content_href)
     _assert_digest_or_race(labels, desired_digest, key, context)
     return labels.get(COMPLIANCE_LABEL) or ""
 
@@ -309,16 +309,16 @@ def _reread_holding_digest(
 def _write_pulp_label(
     client: PulpNpmClient, content_href: str, key: str, value: str
 ) -> None:
-    """Write a label, translating a 404 into ``_ContentGone``.
+    """Write a label, translating a 404 into ``ContentGone``.
 
     A monotonic-max write (unlike ``_claim_compliance_digest``'s equality
     CAS), so no ``cas_digest``/``cas_label_key`` is passed -- this just
-    guards the write path the same way ``_read_pulp_labels`` already
+    guards the write path the same way ``read_pulp_labels`` already
     guards the read path, so a concurrent content deletion abandons
     cleanly instead of propagating an uncaught ``PulpError``.
 
     Raises:
-        _ContentGone: The content unit no longer resolves (HTTP 404).
+        ContentGone: The content unit no longer resolves (HTTP 404).
         PulpError: Any other failure, re-raised unchanged.
 
     """
@@ -326,11 +326,11 @@ def _write_pulp_label(
         client.set_label(content_href, key, value)
     except PulpError as exc:
         if exc.status_code == 404:
-            raise _ContentGone from exc
+            raise ContentGone from exc
         raise
 
 
-def _maybe_raise_compliance_level(
+def raise_compliance_level_if_higher(
     client: PulpNpmClient,
     content_href: str,
     cur_level: str,
@@ -362,7 +362,7 @@ def _final_labels_ok(
     """Return True when digest is still ours and level is at least desired.
 
     Raises:
-        _ContentGone: Content vanished.
+        ContentGone: Content vanished.
         click.ClickException: Another writer's digest has replaced ours.
 
     """
@@ -432,7 +432,7 @@ def sync_content_pulp_labels(
     def _round(attempt: int) -> tuple[bool, str]:
         nonlocal holding
         try:
-            labels = _read_pulp_labels(client, content_href)
+            labels = read_pulp_labels(client, content_href)
             if holding:
                 _assert_digest_or_race(
                     labels, desired_digest, key, f"retry round {attempt + 1}"
@@ -461,7 +461,7 @@ def sync_content_pulp_labels(
             cur_level = _reread_holding_digest(
                 client, content_href, desired_digest, key, "before level write"
             )
-            _maybe_raise_compliance_level(
+            raise_compliance_level_if_higher(
                 client, content_href, cur_level, desired_level, key
             )
 
@@ -473,7 +473,7 @@ def sync_content_pulp_labels(
                 f"{key}: level not yet >= {desired_level} "
                 f"(wanted digest {desired_digest})"
             )
-        except _ContentGone:
+        except ContentGone:
             # A missing content unit is a legitimate early stop, not a
             # retry-worthy failure -- abandon this sync cleanly instead of
             # propagating through run_cas_rounds as a failed round.

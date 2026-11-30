@@ -176,7 +176,7 @@ class TestSyncContentPulpLabels:
         Digest must be claimed first (so the fast-path
         ``_labels_already_satisfied`` check does NOT short-circuit) -- a
         concurrent writer then raises the level to L3 while we hold the
-        digest, so ``_maybe_raise_compliance_level`` must see cur_level=L3
+        digest, so ``raise_compliance_level_if_higher`` must see cur_level=L3
         for its own skip-write branch to actually execute.
         """
         client = Mock()
