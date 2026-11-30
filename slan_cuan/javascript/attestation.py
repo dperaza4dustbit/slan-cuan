@@ -355,7 +355,6 @@ def publish_attestation(
     artifact_type: str = DEFAULT_ATTESTATION_ARTIFACT_TYPE,
     name: str | None = None,
     version: str | None = None,
-    oras_options: str | None = None,
     auth_file: Path | None = None,
     verbose: bool = False,
 ) -> str:
@@ -380,9 +379,6 @@ def publish_attestation(
         artifact_type: oras ``--artifact-type`` for the push.
         name: npm package name. Read from the tarball when omitted.
         version: npm package version. Read from the tarball when omitted.
-        oras_options: Accepted for interface parity with the legacy
-            ``ORAS_OPTIONS`` escape hatch; ``slan_cuan.oci.push`` has no
-            equivalent extra-flags mechanism, so this is currently unused.
         auth_file: Optional path to a registry auth file.
         verbose: Whether to log the oras command.
 
@@ -399,8 +395,6 @@ def publish_attestation(
             any reason other than a 404.
 
     """
-    del oras_options  # unused: see docstring
-
     if name is None or version is None:
         name, version = read_package_metadata(tgz_path)
 

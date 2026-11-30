@@ -262,7 +262,6 @@ def _publish_attestation_if_present(
     *,
     attestation_prefix: str,
     require_attestations: bool,
-    oras_options: str | None,
     verbose: bool,
 ) -> bool:
     """Publish a package's attestation OCI artifact if its .att exists.
@@ -290,7 +289,6 @@ def _publish_attestation_if_present(
             predicate_type=DEFAULT_ATTESTATION_PREDICATE_TYPE,
             name=name,
             version=version,
-            oras_options=oras_options,
             verbose=verbose,
         )
     except (PulpError, OrasError) as e:
@@ -309,7 +307,6 @@ def _process_one(
     allow_content_replace: bool,
     attestation_prefix: str | None,
     require_attestations: bool,
-    oras_options: str | None,
     verbose: bool,
 ) -> str:
     """Process one .tgz: exists-check, skip/replace/upload, attestation, sidecar.
@@ -332,7 +329,6 @@ def _process_one(
             allow_content_replace=allow_content_replace,
             attestation_prefix=attestation_prefix,
             require_attestations=require_attestations,
-            oras_options=oras_options,
             verbose=verbose,
         )
     except click.ClickException as e:
@@ -355,7 +351,6 @@ def _process_one_inner(
     allow_content_replace: bool,
     attestation_prefix: str | None,
     require_attestations: bool,
-    oras_options: str | None,
     verbose: bool,
 ) -> str:
     name, version = read_package_metadata(tgz_path)
@@ -401,7 +396,6 @@ def _process_one_inner(
                 version,
                 attestation_prefix=attestation_prefix or "",
                 require_attestations=require_attestations,
-                oras_options=oras_options,
                 verbose=verbose,
             ):
                 return "failed"
@@ -433,7 +427,6 @@ def _process_one_inner(
         version,
         attestation_prefix=attestation_prefix or "",
         require_attestations=require_attestations,
-        oras_options=oras_options,
         verbose=verbose,
     ):
         return "failed"
@@ -662,12 +655,6 @@ def _print_summary(
     default=None,
     help="Optional RFC3339 timestamp for runDetails.metadata.finishedOn.",
 )
-@click.option(
-    "--oras-options",
-    type=str,
-    default=None,
-    help="Extra oras options for attestation OCI publish.",
-)
 @click.pass_obj
 def upload(
     ctx: GlobalContext,
@@ -694,7 +681,6 @@ def upload(
     build_type: str,
     builder_id: str,
     release_time: str | None,
-    oras_options: str | None,
 ) -> None:
     """Upload npm package tarballs to a Pulp npm repository."""
     assert_not_python_wheels_repository(pulp_repository)
@@ -783,7 +769,6 @@ def upload(
                 allow_content_replace=allow_content_replace,
                 attestation_prefix=attestation_prefix,
                 require_attestations=require_attestations,
-                oras_options=oras_options,
                 verbose=ctx.verbose,
             )
             {"uploaded": uploaded, "skipped": skipped, "failed": failed}[

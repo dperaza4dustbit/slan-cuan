@@ -270,8 +270,6 @@ spec:
           value: $(params.PULP_CUSTOM_HEADERS)
         - name: SLAN_CUAN_JAVASCRIPT_UPLOAD_COSIGN_SECRET_DIR
           value: /etc/cosign-secret
-        - name: SLAN_CUAN_JAVASCRIPT_UPLOAD_ORAS_OPTIONS
-          value: $(params.orasOptions)
         - name: SLAN_CUAN_JAVASCRIPT_UPLOAD_PULP_USERNAME
           valueFrom:
             secretKeyRef:
