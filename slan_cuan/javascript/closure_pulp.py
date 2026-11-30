@@ -1,32 +1,34 @@
-"""Pulp I/O and the compliance-label CAS protocol for npm closure sync.
+"""Pulp access and compliance-label syncing for npm closure.
 
-Direct port of ``scripts/npm/update-npm-closure``'s Pulp-label helpers and
-``sync_content_pulp_labels`` (lines 439-659), rewritten against
-``PulpNpmClient.get_labels``/``PulpNpmClient.set_label`` (Task 9) instead of
-the original's raw ``pulp_post``/``find_content_in_repo`` HTTP calls, with
-every ``SystemExit`` converted to ``click.ClickException`` since this module
-backs CLI commands.
+Each npm package stored in Pulp carries two labels that record its
+compliance state:
 
-Pulp labels (``lw.compliance_level``, ``lw.compliance_oci_digest``) use the
-OCI digest as an optimistic lock: write the digest first and re-read; only
-then write the level (after another re-read for sticky max). If another
-digest is present, fail closed so the release can be retried. Levels are
-sticky (never downgraded).
+- the compliance level (L1, L2 or L3), and
+- the digest of the published compliance document that level was taken from.
 
-``PulpClientBase.get_labels``/``set_label`` (Task 1) are single
-HTTP-round-trip primitives with no retry/backoff/sticky-max logic of their
-own -- all of that multi-step orchestration (claim, re-verify, sticky-max
-raise, re-verify, retry loop) lives here, built from repeated calls to those
-two primitives.
+Several releases can run at once and touch the same package, and Pulp has no
+atomic "update if unchanged" operation for labels. This module therefore uses
+the digest as a lock. A writer claims the package by writing its digest,
+reads the labels back to confirm the claim held, and only then raises the
+level. Two rules keep concurrent writers from corrupting each other:
 
-Foreign-digest handling matches the original script's
-``_assert_digest_or_race``: once this writer has claimed (or observed itself
-holding) the digest lock, seeing any other digest -- or an emptied digest --
-at a later re-read raises ``click.ClickException`` immediately ("refusing
-overwrite; retry the release"). It is never retried, because a retry round
-would re-claim and silently clobber the concurrent writer's digest. The only
-retried condition is "our digest is held but the level has not yet reached
-the desired level" in the final verify.
+- A level is never lowered. If another release has already set a higher
+  level, it stays.
+- If a different digest ever appears after this writer has claimed the
+  package, another writer has taken over. The sync stops with an error and
+  the release should be retried. It does not retry on its own, because doing
+  so would overwrite the other writer's claim.
+
+The only condition retried automatically is a level that has not yet reached
+the desired value even though this writer still holds the claim. Retries back
+off with increasing delays, up to a configurable limit.
+
+The module also provides small helpers for finding packages in a repository
+and a general retry loop shared by the other closure modules.
+
+Failures are reported as ``click.ClickException`` because these functions back
+CLI commands. The label operations are built from single read and write calls
+on the Pulp client, so all multi-step logic lives here.
 """
 
 from __future__ import annotations
