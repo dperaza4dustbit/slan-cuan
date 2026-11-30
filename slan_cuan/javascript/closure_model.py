@@ -1,29 +1,31 @@
-"""Pure data model for npm "Trusted Libraries" compliance closure.
+"""Data model for tracking npm compliance against Trusted Libraries (TL).
 
-Schema v3 (an upstream ``assess`` step writes the initial doc; a closure
-updater mutates gap lists + level only):
+A package is rated by how much of its dependency tree is available from TL:
 
-  direct_dependencies  immutable [{name, requested}] from package.json
-  missing_gaps         mutable [name@version, ...] not on TL yet
-  pending_l3_gaps      mutable [name@version, ...] on TL but not L3
-  compliance_level     L1 if missing_gaps; L2 if pending_l3_gaps; else L3
+- Level 1: at least one dependency is missing from TL.
+- Level 2: every dependency is on TL, but at least one has not yet reached
+  the highest assurance level.
+- Level 3: every dependency is on TL at the highest assurance level.
 
-The global closure index (a separate OCI artifact) maps a blocker
-``name@version`` key to the set of parent ``name@version`` keys waiting on
-it: ``{"entries": {blocker_key: {"parents": [...]}}}``.
+Two structures are modeled here:
 
-This module is intentionally side-effect-free: every function takes plain
-dicts/strings/lists and returns the same, with no I/O, subprocess, HTTP, or
-environment reads. That is what keeps it cheaply, independently testable,
-and is the reason it is split out from ``closure_pulp.py``/``closure_oci.py``
-(Pulp- and OCI/env-touching siblings). In particular, ``compliance_oci`` is
-always accepted as a parameter rather than computed here — computing it
-requires reading a compliance-image-prefix value, which belongs to
-``closure_oci.py``.
+- The compliance document, one per package version. It records the package's
+  direct dependencies (fixed once written) and two lists of blocking
+  dependencies: those missing from TL and those not yet at the highest level.
+  As blockers get resolved they are removed from these lists, and the
+  compliance level is recomputed from what remains.
+- The closure index, shared across all packages. It maps each blocking
+  dependency to the packages waiting on it, so that resolving one blocker
+  tells us which packages to re-evaluate.
 
-Direct port of ``scripts/npm/update-npm-closure``'s same-named functions
-(lines 68-354 and 930-1014), with every ``SystemExit`` converted to
-``click.ClickException`` since this module backs CLI commands.
+Dependencies are identified as ``name@version`` strings throughout.
+
+Everything in this module is pure: functions take and return plain data and
+never touch the network, filesystem, subprocesses, or environment. This keeps
+them easy to test in isolation. Anything that needs outside state, such as
+the registry location of the compliance image, must be passed in by the
+caller. Invalid input is reported with ``click.ClickException``, since these
+functions back CLI commands.
 """
 
 from __future__ import annotations
