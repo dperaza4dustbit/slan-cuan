@@ -387,15 +387,15 @@ class TestUploadCommand:
             existing_href, COMPLIANCE_LABEL_KEY, "L3"
         )
 
-    def test_upload_skip_path_content_gone_during_label_write_is_warning(
+    def test_upload_skip_path_content_gone_during_label_write_fails_file(
         self, runner: CliRunner, tmp_path: Path, mocks: SimpleNamespace
     ) -> None:
-        """Content deleted concurrently during the label write warns, not fails.
+        """Content deleted concurrently during the label write fails the file.
 
         The content unit disappearing between our own sha256 check and the
-        compliance label write is a narrow race; the upload itself already
-        succeeded (identical content was confirmed present), so this must
-        not fail the file.
+        compliance label write means "identical content already in Pulp" no
+        longer holds and no label was written, so the file must not be
+        reported as skipped/successful.
         """
         files_dir = tmp_path / "files"
         _touch_tgz(files_dir, "pkg-1.0.0.tgz")
@@ -416,8 +416,8 @@ class TestUploadCommand:
 
         result = runner.invoke(main, [*_BASE_ARGS, "--files-dir", str(files_dir)])
 
-        assert result.exit_code == 0, result.output
-        assert "Skipped - already in Pulp (1)" in result.output
+        assert result.exit_code != 0, result.output
+        assert "Skipped - already in Pulp (1)" not in result.output
         assert "vanished" in result.output
 
     def test_upload_publishes_attestation_when_prefix_set(

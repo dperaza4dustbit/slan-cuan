@@ -229,13 +229,15 @@ def _apply_compliance_label_sticky(
     so this path enforces the same "never write compliance_level downward"
     invariant as the rest of the compliance-label CAS protocol.
 
-    If the content unit is deleted concurrently (observed as a 404 while
-    reading or writing the label), the label update is abandoned with a
-    warning rather than failing the file: the upload itself already
-    succeeded (identical content is confirmed present in Pulp), and
-    `upload`'s per-artifact flow has no larger retry loop to resume into,
-    so a disappearing content unit for this narrow race is treated the
-    same "best effort, warn and continue" way as the sidecar upload below.
+    If the content unit 404s (it was resolved moments earlier, so it was
+    deleted or replaced concurrently), the file fails: the skip path reports
+    "identical content already in Pulp", which is no longer true, and
+    carrying on would leave the unit without its compliance label while
+    reporting success. Failing the file lets the next upload run retry it.
+
+    Raises:
+        click.ClickException: The content unit no longer resolves.
+
     """
     key = node_key(name, version)
     try:
@@ -244,11 +246,11 @@ def _apply_compliance_label_sticky(
         closure_pulp.raise_compliance_level_if_higher(
             client, content_href, cur_level, desired_level, key
         )
-    except closure_pulp.ContentGone:
-        click.echo(
-            f"WARNING: {key} content unit vanished before compliance label "
-            "update; skipping"
-        )
+    except closure_pulp.ContentGone as exc:
+        raise click.ClickException(
+            f"{key} content unit {content_href} vanished before the "
+            "compliance label update; label not written"
+        ) from exc
 
 
 def _publish_attestation_if_present(
