@@ -442,10 +442,11 @@ class TestSyncContentPulpLabels:
                 DIGEST,
             )
 
-    def test_sync_labels_claim_write_404_abandons_gracefully(self):
-        """A 404 on the digest-claim write is treated like a vanished unit."""
+    def test_sync_labels_claim_write_404_noop_when_package_absent(self):
+        """A 404 on the claim write is a no-op if the package left the repo."""
         client = Mock()
         client.get_labels.return_value = {}
+        client.find_by_name_version.return_value = None
         client.set_label.side_effect = PulpError(
             "not found", status_code=404, response_body=""
         )
@@ -460,31 +461,33 @@ class TestSyncContentPulpLabels:
         )
         client.set_label.assert_called_once()
 
-    def test_sync_labels_level_write_404_abandons_gracefully(self):
-        """A 404 on the level write is treated like a vanished unit."""
+    def test_sync_labels_level_write_404_fails_closed_after_claim(self):
+        """A 404 on the level write, after our claim, must not report success."""
         client = Mock()
         client.get_labels.side_effect = [
             {},
             {COMPLIANCE_DIGEST_LABEL: DIGEST},
             {COMPLIANCE_DIGEST_LABEL: DIGEST},
         ]
+        client.find_by_name_version.return_value = None
 
         def _set_label(href, key, value, **kwargs):
             if key == COMPLIANCE_LABEL:
                 raise PulpError("not found", status_code=404, response_body="")
 
         client.set_label.side_effect = _set_label
-        sync_content_pulp_labels(
-            client,
-            CONTENT_HREF,
-            REPO_VERSION_HREF,
-            "pkg",
-            "1.0.0",
-            "L2",
-            DIGEST,
-        )
-        keys = [c.args[1] for c in client.set_label.call_args_list]
-        assert keys == [COMPLIANCE_DIGEST_LABEL, COMPLIANCE_LABEL]
+        with pytest.raises(
+            click.ClickException, match="vanished after the digest"
+        ):
+            sync_content_pulp_labels(
+                client,
+                CONTENT_HREF,
+                REPO_VERSION_HREF,
+                "pkg",
+                "1.0.0",
+                "L2",
+                DIGEST,
+            )
 
     def test_sync_labels_level_write_non_404_error_propagates(self):
         """A non-404 PulpError on the level write is not swallowed."""
@@ -511,12 +514,13 @@ class TestSyncContentPulpLabels:
                 DIGEST,
             )
 
-    def test_sync_labels_noop_when_content_not_found(self):
-        """A missing content unit is a clean no-op, not an error."""
+    def test_sync_labels_noop_when_package_not_in_repo_version(self):
+        """A 404 href and no name@version match in the repo is a clean no-op."""
         client = Mock()
         client.get_labels.side_effect = PulpError(
             "not found", status_code=404, response_body=""
         )
+        client.find_by_name_version.return_value = None
         sync_content_pulp_labels(
             client,
             CONTENT_HREF,
@@ -526,6 +530,28 @@ class TestSyncContentPulpLabels:
             "L2",
             DIGEST,
         )
+        client.set_label.assert_not_called()
+        client.find_by_name_version.assert_called_once_with(
+            "pkg", "1.0.0", REPO_VERSION_HREF
+        )
+
+    def test_sync_labels_stale_href_fails_closed(self):
+        """A stale href (package resolves elsewhere) must raise, not succeed."""
+        client = Mock()
+        client.get_labels.side_effect = PulpError(
+            "not found", status_code=404, response_body=""
+        )
+        client.find_by_name_version.return_value = {"pulp_href": "/new/href/"}
+        with pytest.raises(click.ClickException, match="/new/href/"):
+            sync_content_pulp_labels(
+                client,
+                CONTENT_HREF,
+                REPO_VERSION_HREF,
+                "pkg",
+                "1.0.0",
+                "L2",
+                DIGEST,
+            )
         client.set_label.assert_not_called()
 
     def test_sync_labels_retries_before_succeeding(self):

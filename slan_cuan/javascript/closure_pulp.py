@@ -405,16 +405,20 @@ def sync_content_pulp_labels(
     step 1 of a later round) raises immediately -- never retried, since a
     retry would re-claim and silently overwrite the concurrent writer.
 
-    ``repo_version_href`` is accepted for interface symmetry with
-    ``find_content_in_repo`` (which callers use to resolve ``content_href``
-    before calling this function) -- once resolved, this protocol re-reads
-    directly by ``content_href`` via ``client.get_labels``, so it is not
-    used in the body here.
+    Labels are read and written by ``content_href``. If ``content_href``
+    404s, ``repo_version_href`` is used to look the package up by
+    ``name@version`` (as the original script did on every read): when the
+    package is absent from the repo version and this writer has not yet
+    claimed the digest, there is nothing to label and the sync is a no-op.
+    Otherwise -- the package still resolves under a different href (a stale
+    href, e.g. after an upload replace), or the unit vanished after our
+    claim -- the sync fails closed instead of silently writing no labels.
 
     Raises:
         click.ClickException: A concurrent writer's digest was seen after
-            our claim (fail closed, no retry), or the level verify never
-            caught up within ``max_retries`` rounds.
+            our claim (fail closed, no retry), the level verify never
+            caught up within ``max_retries`` rounds, or ``content_href`` is
+            stale/vanished mid-sync.
 
     """
     if max_retries is None:
@@ -473,16 +477,28 @@ def sync_content_pulp_labels(
                 f"{key}: level not yet >= {desired_level} "
                 f"(wanted digest {desired_digest})"
             )
-        except ContentGone:
-            # A missing content unit is a legitimate early stop, not a
-            # retry-worthy failure -- abandon this sync cleanly instead of
-            # propagating through run_cas_rounds as a failed round.
-            click.echo(
-                f"Pulp label sync for {key} abandoned: content unit no "
-                "longer found (likely destroyed mid-sync, e.g. by an "
-                "upload replace); no labels written this round",
-                err=True,
+        except ContentGone as exc:
+            current = find_content_in_repo(
+                client, name, version, repo_version_href
             )
-            return True, ""
+            if current is None and not holding:
+                # Package is not in this repo version: nothing to label
+                # (matches the original script's no-op).
+                click.echo(
+                    f"Pulp label sync for {key} skipped: package not found "
+                    "in the repo version; no labels written",
+                    err=True,
+                )
+                return True, ""
+            raise click.ClickException(
+                f"Pulp label sync for {key} failed: content href "
+                f"{content_href} not found"
+                + (
+                    f" (package now resolves to {current.get('pulp_href')})"
+                    if current
+                    else " (content vanished after the digest claim)"
+                )
+                + "; refusing to report success with no labels written"
+            ) from exc
 
     run_cas_rounds(max_retries, _round, retry_label="Pulp label CAS")
