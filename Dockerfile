@@ -70,7 +70,7 @@ ENV SSL_CERT_FILE=/etc/pki/tls/certs/ca-bundle.crt
 COPY tekton/tasks/ /tekton/tasks/
 
 # Cosign binary for generate-and-sign-npm-attestations
-COPY --from=cosign-bin /ko-app/cosign /usr/local/bin/cosign
+COPY --from=cosign-bin /usr/local/bin/cosign /usr/local/bin/cosign
 
 # npm-to-Pulp release scripts
 COPY scripts/npm/ /usr/local/bin/
