@@ -59,6 +59,28 @@ spec:
       type: string
       description: When true, fail if signing material or .att files are missing
       default: "false"
+    - name: COSIGN_KEY_PATH
+      type: string
+      description: >-
+        Local cosign keyfile override for package attestations. Empty uses
+        <cosign-secret-dir>/cosign.key.
+      default: ""
+    - name: BUILD_TYPE
+      type: string
+      description: >-
+        SLSA buildDefinition.buildType URI. Empty uses the slan-cuan default.
+      default: ""
+    - name: BUILDER_ID
+      type: string
+      description: >-
+        SLSA runDetails.builder.id URI. Empty uses the slan-cuan default.
+      default: ""
+    - name: RELEASE_TIME
+      type: string
+      description: >-
+        Optional RFC3339 timestamp for runDetails.metadata.finishedOn.
+        Empty omits it (keeps re-signing deterministic).
+      default: ""
     - name: ALLOW_CONTENT_REPLACE
       type: string
       description: >
@@ -270,6 +292,14 @@ spec:
           value: $(params.PULP_CUSTOM_HEADERS)
         - name: SLAN_CUAN_JAVASCRIPT_UPLOAD_COSIGN_SECRET_DIR
           value: /etc/cosign-secret
+        - name: SLAN_CUAN_JAVASCRIPT_UPLOAD_COSIGN_KEY_PATH
+          value: $(params.COSIGN_KEY_PATH)
+        - name: SLAN_CUAN_JAVASCRIPT_UPLOAD_BUILD_TYPE
+          value: $(params.BUILD_TYPE)
+        - name: SLAN_CUAN_JAVASCRIPT_UPLOAD_BUILDER_ID
+          value: $(params.BUILDER_ID)
+        - name: SLAN_CUAN_JAVASCRIPT_UPLOAD_RELEASE_TIME
+          value: $(params.RELEASE_TIME)
         - name: SLAN_CUAN_JAVASCRIPT_UPLOAD_PULP_USERNAME
           valueFrom:
             secretKeyRef:

@@ -282,6 +282,23 @@ class TestUploadCommand:
             tgz_b, "b", "1.0.0", labels=None
         )
 
+    def test_upload_compliance_sidecar_level_with_trailing_newline_is_invalid(
+        self, runner: CliRunner, tmp_path: Path, mocks: SimpleNamespace
+    ) -> None:
+        """A level with a trailing newline must not pass validation."""
+        files_dir = tmp_path / "files"
+        _touch_tgz(files_dir, "a-1.0.0.tgz")
+        (files_dir / "a-1.0.0.tl-compliance.json").write_text(
+            json.dumps({"compliance_level": "L1\n"})
+        )
+        mocks.read_metadata.return_value = ("a", "1.0.0")
+
+        result = runner.invoke(main, [*_BASE_ARGS, "--files-dir", str(files_dir)])
+
+        assert result.exit_code != 0
+        assert "Failed (1)" in result.output
+        mocks.client.upload_content.assert_not_called()
+
     def test_upload_missing_package_json_fails_only_that_file(
         self, runner: CliRunner, tmp_path: Path, mocks: SimpleNamespace
     ) -> None:

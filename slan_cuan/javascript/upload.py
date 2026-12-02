@@ -44,7 +44,7 @@ DEFAULT_COSIGN_SECRET_DIR = Path("/etc/cosign-secret")
 
 #: Pulp label key npm-pulp-upload sets from a *.tl-compliance.json sidecar.
 COMPLIANCE_LABEL_KEY = "lw.compliance_level"
-_COMPLIANCE_LEVEL_RE = re.compile(r"^L[123]$")
+_COMPLIANCE_LEVEL_RE = re.compile(r"L[123]")
 _MAX_COMPLIANCE_SIDECAR_BYTES = 1_048_576  # 1 MiB
 _UNSAFE_SEGMENT_RE = re.compile(r"[^A-Za-z0-9._@+-]+")
 
@@ -101,7 +101,7 @@ def _validate_compliance_sidecar(sidecar: Path) -> str | None:
         )
 
     level = data.get("compliance_level")
-    if not isinstance(level, str) or not _COMPLIANCE_LEVEL_RE.match(level):
+    if not isinstance(level, str) or not _COMPLIANCE_LEVEL_RE.fullmatch(level):
         raise click.ClickException(
             f"invalid compliance sidecar {sidecar}: compliance_level must "
             "be L1, L2, or L3"
