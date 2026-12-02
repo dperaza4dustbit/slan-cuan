@@ -476,6 +476,24 @@ class TestUploadCommand:
             pub_kwargs["attestation_image_prefix"] == "quay.io/foo/attestations"
         )
 
+    def test_upload_stray_att_without_prefix_does_not_publish_or_fail(
+        self, runner: CliRunner, tmp_path: Path, mocks: SimpleNamespace
+    ) -> None:
+        """With no attestation prefix, a stray .att is ignored, not a failure."""
+        files_dir = tmp_path / "files"
+        _touch_tgz(files_dir, "pkg-1.0.0.tgz")
+        (files_dir / "pkg-1.0.0.tgz.att").write_text("{}")
+        mocks.read_metadata.return_value = ("pkg", "1.0.0")
+        mocks.client.upload_content.return_value = NpmContentUnit(
+            pulp_href="/href/pkg/", name="pkg", version="1.0.0"
+        )
+
+        result = runner.invoke(main, [*_BASE_ARGS, "--files-dir", str(files_dir)])
+
+        assert result.exit_code == 0, result.output
+        assert "Failed (0)" in result.output
+        mocks.publish_attestation.assert_not_called()
+
     def test_upload_require_attestations_without_prefix_raises_before_processing(
         self, runner: CliRunner, tmp_path: Path, mocks: SimpleNamespace
     ) -> None:

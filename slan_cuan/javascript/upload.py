@@ -268,8 +268,14 @@ def _publish_attestation_if_present(
 
     Returns False (caller fails the file) when REQUIRE_ATTESTATIONS is set
     and the .att is missing, or when the publish itself fails. Returns True
-    on an unenforced skip or a successful publish.
+    on an unenforced skip or a successful publish. With no attestation
+    prefix configured there is nowhere to publish, so this is a no-op even
+    if a stray ``.att`` exists (the command already rejects
+    ``--require-attestations`` without a prefix).
     """
+    if not attestation_prefix:
+        return True
+
     att_path = tgz_path.with_name(tgz_path.name + ".att")
     if not att_path.is_file():
         if require_attestations:
