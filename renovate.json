@@ -1,0 +1,14 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "tekton": {
+    "managerFilePatterns": ["/^tekton/tasks/.+\\.ya?ml$/"],
+    "includePaths": [".tekton/**", "tekton/tasks/**"],
+    "packageRules": [
+      {
+        "description": "Bump the slan-cuan image digest pinned in the Tekton tasks, tracking the latest released image",
+        "matchPackageNames": ["quay.io/light-factory/slan-cuan"],
+        "enabled": true
+      }
+    ]
+  }
+}
