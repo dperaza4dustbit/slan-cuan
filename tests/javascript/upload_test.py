@@ -108,6 +108,9 @@ def mocks():
         publish_attestation = stack.enter_context(
             patch("slan_cuan.javascript.upload.publish_attestation")
         )
+        publish_sbom = stack.enter_context(
+            patch("slan_cuan.javascript.upload.publish_sbom")
+        )
 
         client.find_by_name_version.return_value = None
         client.upload_content.return_value = NpmContentUnit(
@@ -126,6 +129,7 @@ def mocks():
             checksum=checksum,
             sign=sign,
             publish_attestation=publish_attestation,
+            publish_sbom=publish_sbom,
         )
 
 
@@ -457,6 +461,8 @@ class TestUploadCommand:
                 str(files_dir),
                 "--attestation-image-prefix",
                 "quay.io/foo/attestations",
+                "--sbom-repository-url",
+                "https://npm.registry.redhat.com",
             ],
         )
 
@@ -475,6 +481,12 @@ class TestUploadCommand:
         assert (
             pub_kwargs["attestation_image_prefix"] == "quay.io/foo/attestations"
         )
+        mocks.publish_sbom.assert_called_once()
+        sbom_kwargs = mocks.publish_sbom.call_args.kwargs
+        assert sbom_kwargs["sbom_image_prefix"] == "quay.io/foo/attestations"
+        assert sbom_kwargs["name"] == "pkg"
+        assert sbom_kwargs["version"] == "1.0.0"
+        assert sbom_kwargs["repository_url"] == "https://npm.registry.redhat.com"
 
     def test_upload_stray_att_without_prefix_does_not_publish_or_fail(
         self, runner: CliRunner, tmp_path: Path, mocks: SimpleNamespace
@@ -493,6 +505,7 @@ class TestUploadCommand:
         assert result.exit_code == 0, result.output
         assert "Failed (0)" in result.output
         mocks.publish_attestation.assert_not_called()
+        mocks.publish_sbom.assert_not_called()
 
     def test_upload_require_attestations_without_prefix_raises_before_processing(
         self, runner: CliRunner, tmp_path: Path, mocks: SimpleNamespace
@@ -514,6 +527,29 @@ class TestUploadCommand:
         assert result.exit_code != 0
         mocks.read_metadata.assert_not_called()
         mocks.client_cls.assert_not_called()
+
+    def test_upload_prefix_without_sbom_repository_url_fails_fast(
+        self, runner: CliRunner, tmp_path: Path, mocks: SimpleNamespace
+    ) -> None:
+        """OCI prefix without --sbom-repository-url fails before upload."""
+        files_dir = tmp_path / "files"
+        _touch_tgz(files_dir, "pkg-1.0.0.tgz")
+
+        result = runner.invoke(
+            main,
+            [
+                *_BASE_ARGS,
+                "--files-dir",
+                str(files_dir),
+                "--attestation-image-prefix",
+                "quay.io/foo/attestations",
+            ],
+        )
+
+        assert result.exit_code != 0
+        assert "sbom-repository-url" in result.output
+        mocks.client_cls.assert_not_called()
+        mocks.publish_sbom.assert_not_called()
 
     def test_upload_sidecar_upload_failure_is_warning_not_failure(
         self, runner: CliRunner, tmp_path: Path, mocks: SimpleNamespace
@@ -769,6 +805,8 @@ class TestPythonWheelsRepositoryGuard:
                 str(files_dir),
                 "--attestation-image-prefix",
                 "quay.io/org/att",
+                "--sbom-repository-url",
+                "https://npm.registry.redhat.com",
             ],
         )
 
@@ -804,6 +842,8 @@ class TestPythonWheelsRepositoryGuard:
                 str(files_dir),
                 "--attestation-image-prefix",
                 "quay.io/org/att",
+                "--sbom-repository-url",
+                "https://npm.registry.redhat.com",
             ],
         )
 
@@ -834,6 +874,8 @@ class TestUploadDryRun:
                 "--allow-content-replace",
                 "--attestation-image-prefix",
                 "quay.io/org/att",
+                "--sbom-repository-url",
+                "https://npm.registry.redhat.com",
             ],
         )
 
@@ -841,6 +883,7 @@ class TestUploadDryRun:
         assert f"Would upload {tgz}" in result.output
         assert str(sidecar) in result.output
         assert "quay.io/org/att" in result.output
+        assert "repository_url=https://npm.registry.redhat.com" in result.output
         assert "--allow-content-replace" in result.output
         mocks.client_cls.assert_not_called()
         mocks.resolve_repo.assert_not_called()

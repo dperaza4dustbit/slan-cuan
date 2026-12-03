@@ -69,10 +69,10 @@ def normalize_oci_registry_base(prefix: str) -> str:
     return base
 
 
-def attestation_oci_tag(name: str, version: str) -> str:
-    """Build the mutable OCI tag used for a package's attestation artifact.
+def oci_package_tag(name: str, version: str, suffix: str) -> str:
+    """Build a mutable OCI tag for a package artifact with the given suffix.
 
-    Port of ``npm-common.sh``'s ``attestation_oci_tag``. Scoped names
+    Port of ``npm-common.sh``'s ``_oci_package_tag``. Scoped names
     (``@scope/pkg``) have their leading ``@`` stripped and ``/`` replaced
     with ``--`` so a scoped and unscoped name can never collide (e.g.
     ``@a/b`` and ``a-b`` tag differently). The result is sanitized to the
@@ -82,20 +82,37 @@ def attestation_oci_tag(name: str, version: str) -> str:
     Args:
         name: npm package name, scoped or unscoped.
         version: npm package version (may include semver build metadata).
+        suffix: Tag suffix (``att``, ``sbom``, ``sbom-att``, …).
 
     Returns:
         A sanitized, length-capped OCI tag.
 
     """
     if name.startswith("@"):
-        raw = f"{name[1:].replace('/', '--')}-{version}-att"
+        raw = f"{name[1:].replace('/', '--')}-{version}-{suffix}"
     else:
-        raw = f"{name}-{version}-att"
+        raw = f"{name}-{version}-{suffix}"
 
     sanitized = _OCI_TAG_INVALID_CHARS_RE.sub("-", raw)
     if not _OCI_TAG_FIRST_CHAR_RE.match(sanitized):
         sanitized = f"_{sanitized}"
     return sanitized[:_OCI_TAG_MAX_LENGTH]
+
+
+def attestation_oci_tag(name: str, version: str) -> str:
+    """Build the mutable OCI tag used for a package's attestation artifact.
+
+    Port of ``npm-common.sh``'s ``attestation_oci_tag``.
+
+    Args:
+        name: npm package name, scoped or unscoped.
+        version: npm package version (may include semver build metadata).
+
+    Returns:
+        A sanitized, length-capped OCI tag ending in ``-att``.
+
+    """
+    return oci_package_tag(name, version, "att")
 
 
 def _build_predicate(
@@ -224,6 +241,126 @@ def _cosign_supports_use_signing_config() -> bool:
     return "--use-signing-config" in combined_output
 
 
+def sign_blob(
+    blob_path: Path,
+    output_path: Path,
+    *,
+    predicate_type: str,
+    build_type: str,
+    builder_id: str,
+    cosign_key_path: Path | None,
+    cosign_secret_dir: Path,
+    release_time: str | None,
+    require_signing: bool,
+) -> Path | None:
+    """Sign an arbitrary blob with ``cosign attest-blob`` (DSSE envelope).
+
+    Port of ``npm-common.sh``'s ``npm_cosign_attest_blob``. Builds the
+    in-toto SLSA predicate, signs with whichever material
+    ``_resolve_sign_mode`` selects, validates the DSSE shape, and writes
+    the envelope to ``output_path``.
+
+    Args:
+        blob_path: Local file to attest (tarball, CycloneDX JSON, …).
+        output_path: Destination path for the DSSE envelope.
+        predicate_type: SLSA predicate URI (cosign ``--type=``).
+        build_type: SLSA ``buildDefinition.buildType`` URI.
+        builder_id: SLSA ``runDetails.builder.id`` URI.
+        cosign_key_path: Local cosign keyfile path override. Defaults to
+            ``{cosign_secret_dir}/cosign.key`` when ``None``.
+        cosign_secret_dir: Directory holding cosign signing secrets
+            (``cosign.key``, ``SIGN_KEY``, ``REKOR_URL``, AWS_* files).
+        release_time: Optional RFC3339 timestamp for
+            ``runDetails.metadata.finishedOn``. Omitted when unset.
+        require_signing: If ``True``, raise when no signing material is
+            found instead of skipping.
+
+    Returns:
+        ``output_path`` on success, or ``None`` if no signing material
+        was found and ``require_signing`` is ``False``.
+
+    Raises:
+        click.ClickException: If signing material requirements aren't
+            met (see ``_resolve_sign_mode``), ``cosign`` fails, or its
+            output isn't a valid DSSE envelope.
+
+    """
+    resolved_key_path = cosign_key_path or (cosign_secret_dir / "cosign.key")
+    sign_mode = _resolve_sign_mode(
+        cosign_key_path=resolved_key_path,
+        cosign_secret_dir=cosign_secret_dir,
+        require_attestations=require_signing,
+    )
+    if sign_mode is None:
+        return None
+    key_args, rekor_args, env_overrides = sign_mode
+
+    predicate = _build_predicate(
+        build_type=build_type, builder_id=builder_id, release_time=release_time
+    )
+
+    env = os.environ.copy()
+    env.update(env_overrides)
+
+    with tempfile.TemporaryDirectory(prefix="slan-cuan-npm-attest-") as tmp_dir:
+        predicate_file = Path(tmp_dir) / "predicate.json"
+        predicate_file.write_text(json.dumps(predicate))
+        dsse_file = Path(tmp_dir) / "dsse.json"
+
+        cosign_bundle_args = (
+            ["--use-signing-config=false"]
+            if _cosign_supports_use_signing_config()
+            else []
+        )
+
+        cmd = [
+            "cosign",
+            "attest-blob",
+            str(blob_path),
+            f"--predicate={predicate_file}",
+            f"--type={predicate_type}",
+            *key_args,
+            "--yes",
+            *rekor_args,
+            *cosign_bundle_args,
+            f"--output-signature={dsse_file}",
+        ]
+        result = subprocess.run(
+            cmd, capture_output=True, text=True, check=False, env=env
+        )
+        if result.returncode != 0:
+            raise click.ClickException(
+                f"Failed to sign attestation for {blob_path}: "
+                f"{result.stderr.strip()}"
+            )
+
+        try:
+            dsse_content = dsse_file.read_text()
+            dsse_data = json.loads(dsse_content)
+        except (OSError, json.JSONDecodeError) as e:
+            raise click.ClickException(
+                f"cosign wrote non-DSSE attestation output for {blob_path}: {e}"
+            ) from e
+
+        payload = (
+            dsse_data.get("payload") if isinstance(dsse_data, dict) else None
+        )
+        signatures = (
+            dsse_data.get("signatures") if isinstance(dsse_data, dict) else None
+        )
+        if not (isinstance(payload, str) and payload) or not (
+            isinstance(signatures, list) and signatures
+        ):
+            raise click.ClickException(
+                f"cosign wrote non-DSSE attestation output for {blob_path} "
+                "(expected payload+signatures via --output-signature)"
+            )
+
+        output_path.write_text(dsse_content)
+
+    return output_path
+
+
 def sign_package(
     tgz_path: Path,
     *,
@@ -267,82 +404,17 @@ def sign_package(
             output isn't a valid DSSE envelope.
 
     """
-    resolved_key_path = cosign_key_path or (cosign_secret_dir / "cosign.key")
-    sign_mode = _resolve_sign_mode(
-        cosign_key_path=resolved_key_path,
+    return sign_blob(
+        tgz_path,
+        tgz_path.with_name(tgz_path.name + ".att"),
+        predicate_type=predicate_type,
+        build_type=build_type,
+        builder_id=builder_id,
+        cosign_key_path=cosign_key_path,
         cosign_secret_dir=cosign_secret_dir,
-        require_attestations=require_attestations,
+        release_time=release_time,
+        require_signing=require_attestations,
     )
-    if sign_mode is None:
-        return None
-    key_args, rekor_args, env_overrides = sign_mode
-
-    predicate = _build_predicate(
-        build_type=build_type, builder_id=builder_id, release_time=release_time
-    )
-
-    env = os.environ.copy()
-    env.update(env_overrides)
-
-    att_path = tgz_path.with_name(tgz_path.name + ".att")
-
-    with tempfile.TemporaryDirectory(prefix="slan-cuan-npm-attest-") as tmp_dir:
-        predicate_file = Path(tmp_dir) / "predicate.json"
-        predicate_file.write_text(json.dumps(predicate))
-        dsse_file = Path(tmp_dir) / "dsse.json"
-
-        cosign_bundle_args = (
-            ["--use-signing-config=false"]
-            if _cosign_supports_use_signing_config()
-            else []
-        )
-
-        cmd = [
-            "cosign",
-            "attest-blob",
-            str(tgz_path),
-            f"--predicate={predicate_file}",
-            f"--type={predicate_type}",
-            *key_args,
-            "--yes",
-            *rekor_args,
-            *cosign_bundle_args,
-            f"--output-signature={dsse_file}",
-        ]
-        result = subprocess.run(
-            cmd, capture_output=True, text=True, check=False, env=env
-        )
-        if result.returncode != 0:
-            raise click.ClickException(
-                f"Failed to sign attestation for {tgz_path}: "
-                f"{result.stderr.strip()}"
-            )
-
-        try:
-            dsse_content = dsse_file.read_text()
-            dsse_data = json.loads(dsse_content)
-        except (OSError, json.JSONDecodeError) as e:
-            raise click.ClickException(
-                f"cosign wrote non-DSSE attestation output for {tgz_path}: {e}"
-            ) from e
-
-        payload = (
-            dsse_data.get("payload") if isinstance(dsse_data, dict) else None
-        )
-        signatures = (
-            dsse_data.get("signatures") if isinstance(dsse_data, dict) else None
-        )
-        if not (isinstance(payload, str) and payload) or not (
-            isinstance(signatures, list) and signatures
-        ):
-            raise click.ClickException(
-                f"cosign wrote non-DSSE attestation output for {tgz_path} "
-                "(expected payload+signatures via --output-signature)"
-            )
-
-        att_path.write_text(dsse_content)
-
-    return att_path
 
 
 def publish_attestation(

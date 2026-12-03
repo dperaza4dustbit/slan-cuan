@@ -792,6 +792,34 @@ class TestPush:
         assert "application/vnd.custom+json" in cmd
 
     @patch("slan_cuan.oci.subprocess.run")
+    def test_push_includes_media_type_as_file_type(
+        self, mock_run: Mock, tmp_path: Path
+    ) -> None:
+        """Push appends FILE:TYPE when media_type is provided."""
+        mock_run.return_value = Mock(
+            returncode=0,
+            stderr="",
+            stdout=(
+                "Digest: "
+                "sha256:1234567890abcdef1234567890abcdef"
+                "1234567890abcdef1234567890abcdef\n"
+            ),
+        )
+        artifact_path = tmp_path / "pkg.bom.json"
+        artifact_path.write_text("{}")
+
+        push(
+            artifact_path,
+            "registry/repo:tag",
+            artifact_type="application/vnd.cyclonedx+json",
+            media_type="application/vnd.cyclonedx+json",
+            annotations={},
+        )
+
+        cmd = mock_run.call_args[0][0]
+        assert cmd[-1] == "pkg.bom.json:application/vnd.cyclonedx+json"
+
+    @patch("slan_cuan.oci.subprocess.run")
     def test_push_with_auth_file(self, mock_run: Mock, tmp_path: Path) -> None:
         """Push includes --registry-config when auth_file provided."""
         mock_run.return_value = Mock(

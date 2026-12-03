@@ -76,8 +76,16 @@ def extract(
         # run touches the network or the filesystem.
         for image_ref_str in images:
             click.echo(f"Would extract {image_ref_str} into {files_dir}")
+        click.echo("Would write images.txt next to files_dir")
         click.echo("Would fetch Chains provenance for each image")
         return
+
+    # Sibling of files_dir (dataDir/images.txt) — consumed by javascript
+    # upload's CycloneDX SBOM discover path (parity with npm-release-extract).
+    images_txt = files_dir.parent / "images.txt"
+    images_txt.parent.mkdir(parents=True, exist_ok=True)
+    images_txt.write_text("".join(f"{image}\n" for image in images))
+    click.echo(f"Wrote {len(images)} snapshot image(s) to {images_txt}")
 
     trusted_namespaces = parse_trusted_namespaces(trusted_provenance_namespaces)
 

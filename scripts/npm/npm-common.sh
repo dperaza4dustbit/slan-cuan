@@ -42,20 +42,21 @@ normalize_oci_registry_base() {
 # this constant (override with ATTESTATION_PREDICATE_TYPE in the environment).
 DEFAULT_ATTESTATION_PREDICATE_TYPE="https://slsa.dev/provenance/v1"
 
-# Mutable Quay tag for a package attestation OCI (writer-only; not a Pulp label).
+# Mutable Quay tag for a package OCI (writer-only; not a Pulp label).
 # Scoped names replace "/" with "--" so @a/b and unscoped a-b cannot collide.
 # Remaining characters outside the OCI tag charset ([A-Za-z0-9._-], max 128,
 # first char [A-Za-z0-9_]) are replaced with "-" so npm build metadata like
-# 2.1.0+build.42 does not break oras push.
-attestation_oci_tag() {
+# 2.1.0+build.42 does not break oras push. suffix is "att" or "sbom".
+_oci_package_tag() {
   local name="$1"
   local version="$2"
+  local suffix="$3"
   local raw
   if [[ "${name}" == @* ]]; then
     local tag="${name#@}"
-    raw="${tag//\//--}-${version}-att"
+    raw="${tag//\//--}-${version}-${suffix}"
   else
-    raw="${name}-${version}-att"
+    raw="${name}-${version}-${suffix}"
   fi
   local sanitized
   sanitized="$(printf '%s' "${raw}" | sed 's/[^A-Za-z0-9._-]/-/g')"
@@ -66,6 +67,136 @@ attestation_oci_tag() {
     sanitized="${sanitized:0:128}"
   fi
   printf '%s' "${sanitized}"
+}
+
+attestation_oci_tag() {
+  _oci_package_tag "$1" "$2" "att"
+}
+
+sbom_oci_tag() {
+  _oci_package_tag "$1" "$2" "sbom"
+}
+
+# DSSE attestation of the CycloneDX document (same cosign path as .tgz .att).
+sbom_attestation_oci_tag() {
+  _oci_package_tag "$1" "$2" "sbom-att"
+}
+
+# Resolve cosign keyfile/KMS args into NPM_COSIGN_* globals.
+# Returns 0 when signing material is available, 1 otherwise.
+# Uses COSIGN_SECRET_DIR (default /etc/cosign-secret) and optional COSIGN_KEY_PATH.
+resolve_npm_cosign_sign_mode() {
+  local secret_dir="${COSIGN_SECRET_DIR:-/etc/cosign-secret}"
+  local key_path="${COSIGN_KEY_PATH:-${secret_dir}/cosign.key}"
+  NPM_COSIGN_SIGN_MODE=""
+  NPM_COSIGN_KEY_ARGS=()
+  NPM_COSIGN_REKOR_ARGS=()
+
+  if [[ -f "${key_path}" ]]; then
+    NPM_COSIGN_SIGN_MODE="keyfile"
+    NPM_COSIGN_KEY_ARGS=(--key "${key_path}")
+    if [[ -s "${secret_dir}/REKOR_URL" ]]; then
+      NPM_COSIGN_REKOR_ARGS=(--rekor-url="$(cat "${secret_dir}/REKOR_URL")")
+    else
+      echo "WARNING: keyfile signing without ${secret_dir}/REKOR_URL;" \
+        "using --tlog-upload=false (dev/offline only)" >&2
+      NPM_COSIGN_REKOR_ARGS=("--tlog-upload=false")
+    fi
+    return 0
+  fi
+
+  if [[ -f "${secret_dir}/SIGN_KEY" ]]; then
+    NPM_COSIGN_SIGN_MODE="kms"
+    local key
+    for key in AWS_DEFAULT_REGION AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY; do
+      if [[ -f "${secret_dir}/${key}" ]]; then
+        export "${key}=$(cat "${secret_dir}/${key}")"
+      fi
+    done
+    NPM_COSIGN_KEY_ARGS=(--key "$(cat "${secret_dir}/SIGN_KEY")")
+    if [[ ! -s "${secret_dir}/REKOR_URL" ]]; then
+      echo "ERROR: KMS signing requires non-empty ${secret_dir}/REKOR_URL" \
+        "for transparency-log upload (found SIGN_KEY but no Rekor URL)" >&2
+      return 1
+    fi
+    NPM_COSIGN_REKOR_ARGS=(--rekor-url="$(cat "${secret_dir}/REKOR_URL")")
+    return 0
+  fi
+
+  return 1
+}
+
+# Sign a blob with cosign attest-blob (DSSE via --output-signature).
+# Requires resolve_npm_cosign_sign_mode to have succeeded.
+# Usage: npm_cosign_attest_blob BLOB_PATH OUT_DSSE_PATH
+npm_cosign_attest_blob() {
+  local blob_path="${1:?blob path required}"
+  local out_dsse="${2:?output DSSE path required}"
+  local predicate_type="${ATTESTATION_PREDICATE_TYPE:-${DEFAULT_ATTESTATION_PREDICATE_TYPE}}"
+  local build_type="${BUILD_TYPE:-https://konflux-ci.dev/NpmPackageBuild@v1}"
+  local builder_id="${BUILDER_ID:-https://konflux-ci.dev/calunga}"
+  local predicate_file dsse_file
+  local -a cosign_bundle_args=()
+
+  if [[ -z "${NPM_COSIGN_SIGN_MODE:-}" ]]; then
+    echo "ERROR: npm_cosign_attest_blob called without resolve_npm_cosign_sign_mode" >&2
+    return 1
+  fi
+  if ! command -v cosign >/dev/null 2>&1; then
+    echo "ERROR: cosign not found on PATH (expected in the release image)" >&2
+    return 1
+  fi
+
+  predicate_file="$(mktemp)"
+  dsse_file="$(mktemp)"
+  jq -n \
+    --arg release_time "${RELEASE_TIME:-}" \
+    --arg build_type "${build_type}" \
+    --arg builder_id "${builder_id}" \
+    '{
+      buildDefinition: {
+        buildType: $build_type,
+        externalParameters: {},
+        resolvedDependencies: []
+      },
+      runDetails: {
+        builder: { id: $builder_id },
+        metadata: (if $release_time == "" then {} else { finishedOn: $release_time } end)
+      }
+    }' > "${predicate_file}"
+
+  if cosign attest-blob --help 2>&1 | grep -q -- '--use-signing-config'; then
+    cosign_bundle_args=(--use-signing-config=false)
+  fi
+
+  # ${arr[@]+"${arr[@]}"} keeps set -u happy when the array is empty.
+  if ! cosign attest-blob "${blob_path}" \
+    --predicate="${predicate_file}" \
+    --type="${predicate_type}" \
+    ${NPM_COSIGN_KEY_ARGS[@]+"${NPM_COSIGN_KEY_ARGS[@]}"} \
+    --yes \
+    ${NPM_COSIGN_REKOR_ARGS[@]+"${NPM_COSIGN_REKOR_ARGS[@]}"} \
+    ${cosign_bundle_args[@]+"${cosign_bundle_args[@]}"} \
+    --output-signature="${dsse_file}"
+  then
+    echo "ERROR: Failed to sign ${blob_path} with cosign (${NPM_COSIGN_SIGN_MODE})" >&2
+    rm -f "${predicate_file}" "${dsse_file}"
+    return 1
+  fi
+
+  if ! jq -e '
+      (.payload | type == "string" and length > 0)
+      and (.signatures | type == "array" and length > 0)
+    ' "${dsse_file}" >/dev/null 2>&1; then
+    echo "ERROR: cosign wrote non-DSSE attestation output for ${blob_path}" \
+      "(expected payload+signatures via --output-signature)" >&2
+    jq -c 'keys' "${dsse_file}" 2>/dev/null >&2 || true
+    rm -f "${predicate_file}" "${dsse_file}"
+    return 1
+  fi
+
+  cp "${dsse_file}" "${out_dsse}"
+  rm -f "${predicate_file}" "${dsse_file}"
 }
 
 # Normalize an OCI/content digest to lowercase sha256:<64 hex>.
