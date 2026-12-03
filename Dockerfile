@@ -43,7 +43,8 @@ ARG RH_IT_CERT
 ARG KUBECTL_VERSION=1.27.2
 
 # Install dependencies
-RUN echo "${RH_IT_CERT}" | base64 -d > /etc/pki/ca-trust/source/anchors/Current-IT-Root-CAs.pem \
+RUN curl -L https://certs.corp.redhat.com/certs/Current-IT-Root-CAs.pem \
+    -o /etc/pki/ca-trust/source/anchors/Current-IT-Root-CAs.pem \
     && update-ca-trust \
     && microdnf install -y \
         python3.12-pip \
