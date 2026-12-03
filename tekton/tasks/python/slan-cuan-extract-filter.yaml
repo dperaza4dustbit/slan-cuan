@@ -114,8 +114,7 @@ spec:
         mountPath: /mnt/trusted-ca
         readOnly: true
     securityContext:
-      runAsNonRoot: true
-      readOnlyRootFilesystem: false
+      runAsUser: 1001
   steps:
     - name: use-trusted-artifact
       ref:
