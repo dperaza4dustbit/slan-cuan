@@ -1,5 +1,15 @@
 """Pulp REST API clients and shared types."""
 
+from slan_cuan.pulp.cli import (  # noqa: F401
+    _pulp_bin,
+    _toml_escape,
+    _write_pulp_config,
+    modify_file_repository,
+    modify_python_repository,
+    run_hosted_pulp,
+    upload_file_content,
+    upload_python_content,
+)
 from slan_cuan.pulp.clients import PulpClientBase, PulpFileClient, PulpMavenClient
 from slan_cuan.pulp.constants import (
     AUTH_TYPE_CERT,
@@ -30,19 +40,6 @@ from slan_cuan.pulp.tasks import (
     PulpTaskPoller,
 )
 
-# Pulp CLI wrapper — additive, no REST change.
-try:
-    from slan_cuan.pulp.cli import (  # noqa: F401
-        PULP_BIN,
-        modify_file_repository,
-        modify_python_repository,
-        run_hosted_pulp,
-        upload_file_content,
-        upload_python_content,
-    )
-except ImportError:  # pragma: no cover — cli optional in some envs
-    pass
-
 __all__ = [
     "AUTH_TYPE_CERT",
     "AUTH_TYPE_TBR",
@@ -60,7 +57,6 @@ __all__ = [
     "MAVEN_DISTRIBUTION_API_PATH_TEMPLATE",
     "MavenDistribution",
     "ModifyResult",
-    "PULP_BIN",
     "PulpClientBase",
     "PulpConfig",
     "PulpError",

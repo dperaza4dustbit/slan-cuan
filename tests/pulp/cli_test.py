@@ -9,8 +9,9 @@ from unittest.mock import Mock, patch
 import pytest
 
 from slan_cuan.pulp.cli import (
-    PULP_BIN,
     _global_args,
+    _pulp_bin,
+    _toml_escape,
     _write_pulp_config,
     modify_file_repository,
     modify_python_repository,
@@ -65,17 +66,109 @@ class TestGlobalArgs:
             assert 'password = "s3cr3t"' in content
         finally:
             path.unlink(missing_ok=True)
-        # None credentials → no file.
-        cfg2 = _cfg(username=None, password=None)
+        # No base_url/domain/creds → no file.
         cfg2 = PulpConfig(
-            base_url="https://pulp.example.com",
+            base_url="",
+            verify_ssl=True,
+            domain=None,
+            auth_type="tbr",
+            username=None,
+            password=None,
+        )
+        assert _write_pulp_config(cfg2) is None
+
+    def test_api_root_always_set(self) -> None:
+        """api_root is set even without credentials (issue #3)."""
+        cfg = PulpConfig(
+            base_url="https://packages.redhat.com",
             verify_ssl=True,
             domain="lightwell",
             auth_type="tbr",
             username=None,
             password=None,
         )
-        assert _write_pulp_config(cfg2) is None
+        path = _write_pulp_config(cfg)
+        assert path is not None
+        try:
+            content = path.read_text()
+            assert 'api_root = "/api/pulp/"' in content
+            assert 'base_url = "https://packages.redhat.com"' in content
+        finally:
+            path.unlink(missing_ok=True)
+
+    def test_toml_escaping(self) -> None:
+        """Backslashes and quotes escaped; control chars rejected (issue #1)."""
+        # Backslash
+        assert _toml_escape("a\\b") == "a\\\\b"
+        # Quote
+        assert _toml_escape('a"b') == 'a\\"b'
+        # Both: backslash first, then quote
+        assert _toml_escape('a\\b"c') == 'a\\\\b\\"c'
+        # Password with backslash, quote, and newline cases via config
+        cfg = PulpConfig(
+            base_url="https://example.com",
+            verify_ssl=True,
+            domain="lightwell",
+            auth_type="tbr",
+            username="u",
+            password='p\\a"b',
+        )
+        path = _write_pulp_config(cfg)
+        assert path is not None
+        try:
+            content = path.read_text()
+            # Should contain properly escaped password
+            assert 'password = "p\\\\a\\"b"' in content
+        finally:
+            path.unlink(missing_ok=True)
+        # Newline must be rejected
+        with pytest.raises(PulpError, match="control character"):
+            _toml_escape("a\nb")
+        cfg_bad = PulpConfig(
+            base_url="https://example.com",
+            verify_ssl=True,
+            domain="lightwell",
+            auth_type="tbr",
+            username="u",
+            password="ab\ncd",
+        )
+        with pytest.raises(PulpError, match="control character"):
+            _write_pulp_config(cfg_bad)
+
+    def test_verify_ssl_forwarded(self) -> None:
+        """verify_ssl=False is rejected until forwarded (issue #2)."""
+        cfg = PulpConfig(
+            base_url="https://example.com",
+            verify_ssl=False,
+            domain="lightwell",
+            auth_type="tbr",
+            username="u",
+            password="p",
+        )
+        with pytest.raises(PulpError, match="verify_ssl=False"):
+            _global_args(cfg)
+
+    def test_ca_cert_forwarded(self, tmp_path: Path) -> None:
+        """ca_cert is forwarded via REQUESTS_CA_BUNDLE env."""
+        ca_file = tmp_path / "ca.crt"
+        ca_file.write_text("cert")
+        cfg = PulpConfig(
+            base_url="https://example.com",
+            verify_ssl=True,
+            ca_cert=ca_file,
+            domain="lightwell",
+            auth_type="tbr",
+            username="u",
+            password="p",
+        )
+        with patch("slan_cuan.pulp.cli.subprocess.run") as mock_run:
+            mock_run.return_value = Mock(
+                returncode=0, stdout='{"pulp_href": "/a/"}', stderr=""
+            )
+            run_hosted_pulp("python", "repository", "list", config=cfg)
+            env = mock_run.call_args[1]["env"]
+            assert env["REQUESTS_CA_BUNDLE"] == str(ca_file)
+            assert env["SSL_CERT_FILE"] == str(ca_file)
 
     def test_dry_run_and_verbose(self) -> None:
         """Dry-run and -v injected."""
@@ -135,6 +228,24 @@ class TestRunHostedPulp:
     """Subprocess invocation and parsing."""
 
     @patch("slan_cuan.pulp.cli.subprocess.run")
+    def test_pulp_bin_resolved_at_call_time(self, mock_run: Mock) -> None:
+        """PULP_BIN resolved inside run_hosted_pulp, not at import (issue #5)."""
+        mock_run.return_value = Mock(
+            returncode=0, stdout='{"pulp_href": "/a/"}', stderr=""
+        )
+        with patch.dict("os.environ", {"PULP_BIN": "custom-pulp"}):
+            assert _pulp_bin() == "custom-pulp"
+            run_hosted_pulp("python", "repository", "list", config=_cfg())
+            cmd = mock_run.call_args[0][0]
+            assert cmd[0] == "custom-pulp"
+        with patch.dict("os.environ", {}, clear=False):
+            # Without override, default is hosted-pulp
+            import os as _os
+
+            _os.environ.pop("PULP_BIN", None)
+            assert _pulp_bin() == "hosted-pulp"
+
+    @patch("slan_cuan.pulp.cli.subprocess.run")
     def test_success_json(self, mock_run: Mock) -> None:
         """Parses JSON output dict."""
         mock_run.return_value = Mock(
@@ -146,7 +257,7 @@ class TestRunHostedPulp:
         assert out["pulp_href"] == "/a/b/"
         # Verify global flags + subcommand in cmd.
         cmd = mock_run.call_args[0][0]
-        assert cmd[0] == PULP_BIN
+        assert cmd[0] == _pulp_bin()
         assert "python" in cmd
         assert "--base-url" in cmd
 

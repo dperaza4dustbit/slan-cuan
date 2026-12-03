@@ -20,7 +20,12 @@ from slan_cuan.pulp.constants import AUTH_TYPE_CERT, AUTH_TYPE_TBR
 from slan_cuan.pulp.exceptions import PulpError
 from slan_cuan.pulp.models import PulpConfig
 
-PULP_BIN = os.environ.get("PULP_BIN", "hosted-pulp")
+_DEFAULT_PULP_BIN = "hosted-pulp"
+
+
+def _pulp_bin() -> str:
+    """Resolve Pulp CLI binary at call time so env overrides in tests work."""
+    return os.environ.get("PULP_BIN", _DEFAULT_PULP_BIN)
 
 
 def _global_args(
@@ -42,6 +47,12 @@ def _global_args(
 
     ``cert`` auth raises ``PulpError`` until a ``cli.toml``-based flow
     that carries ``client_cert``/``client_key`` is added.
+
+    ``verify_ssl`` / ``ca_cert`` are not forwarded as CLI flags; they
+    are handled via environment in ``run_hosted_pulp`` (``REQUESTS_CA_BUNDLE``
+    / ``SSL_CERT_FILE``). ``verify_ssl=False`` is rejected until the CLI
+    exposes a ``--verify`` flag to forward it to.
+
     """
     if config.auth_type == AUTH_TYPE_CERT:
         raise PulpError(
@@ -53,6 +64,13 @@ def _global_args(
     if config.auth_type != AUTH_TYPE_TBR:
         raise PulpError(
             f"Invalid auth type '{config.auth_type}' for pulp CLI",
+            status_code=0,
+            response_body="",
+        )
+    if not config.verify_ssl:
+        raise PulpError(
+            "verify_ssl=False is not yet supported via pulp CLI; "
+            "use the direct REST client or set verify_ssl=True",
             status_code=0,
             response_body="",
         )
@@ -94,11 +112,30 @@ def _global_args(
     return args
 
 
+def _toml_escape(value: str) -> str:
+    r"""Escape a string for TOML basic string (double-quoted).
+
+    Uses ``\\`` and ``\"`` escaping and rejects control characters that
+    would allow injection of extra TOML keys (e.g., newline). Mirrors
+    the fix requested in review: escape ``\\`` first, then ``"``, and
+    reject ``\n``/``\r``/other controls.
+
+    """
+    if any(ord(c) < 0x20 for c in value):
+        raise PulpError(
+            "Credential contains control character (e.g., newline); "
+            "refusing to write cli.toml",
+            status_code=0,
+            response_body="",
+        )
+    return value.replace("\\", "\\\\").replace('"', '\\"')
+
+
 def _write_pulp_config(config: PulpConfig) -> Path | None:
-    """Write a temporary pulp ``cli.toml`` for TBR credentials.
+    """Write a temporary pulp ``cli.toml`` for connection config.
 
     Returns the temp path (caller must unlink it), or ``None`` when no
-    credentials are present. File is created with mode 0600. This
+    relevant fields are present. File is created with mode 0600. This
     mirrors plumbing's ``pulp-upload`` credential protection (plumbing#457)
     — credentials on argv would be visible in ``/proc/<pid>/cmdline``.
 
@@ -106,24 +143,26 @@ def _write_pulp_config(config: PulpConfig) -> Path | None:
     (``[cli]`` section with ``base_url``, ``api_root``, ``username``,
     ``password``, ``domain``) and is consumed via the ``PULP_CLI_CONFIG``
     env var, matching the hosted-pulp ``cli.toml`` location
-    ``~/.config/pulp/cli.toml``.
+    ``~/.config/pulp/cli.toml``. ``api_root`` is set unconditionally when
+    ``base_url`` is present so the pulp-cli default ``/pulp/`` doesn't mask
+    Red Hat Pulp's ``/api/pulp/`` (review #3).
+
     """
-    if not config.username and not config.password:
+    if not any(
+        [config.base_url, config.domain, config.username, config.password]
+    ):
         return None
     # Minimal cli.toml; hosted-pulp and pulp-cli both read this format.
     lines: list[str] = ["[cli]"]
     if config.base_url:
-        lines.append(f'base_url = "{config.base_url}"')
+        lines.append(f'base_url = "{_toml_escape(config.base_url)}"')
         lines.append('api_root = "/api/pulp/"')
     if config.domain:
-        lines.append(f'domain = "{config.domain}"')
+        lines.append(f'domain = "{_toml_escape(config.domain)}"')
     if config.username:
-        # Escape embedded quotes defensively.
-        u = config.username.replace('"', '\\"')
-        lines.append(f'username = "{u}"')
+        lines.append(f'username = "{_toml_escape(config.username)}"')
     if config.password:
-        p = config.password.replace('"', '\\"')
-        lines.append(f'password = "{p}"')
+        lines.append(f'password = "{_toml_escape(config.password)}"')
     content = "\n".join(lines) + "\n"
     fd, path = tempfile.mkstemp(prefix="pulp-cli-", suffix=".toml")
     try:
@@ -180,7 +219,7 @@ def run_hosted_pulp(
         timeout=timeout,
         output=output,
     )
-    cmd = [PULP_BIN, *global_flags, *cli_args]
+    cmd = [_pulp_bin(), *global_flags, *cli_args]
 
     env = os.environ.copy()
     if extra_env:
@@ -194,6 +233,10 @@ def run_hosted_pulp(
         "XDG_CACHE_HOME",
         "/tmp/pulp-cli-cache",  # nosec B108 - /tmp cache, not secrets
     )
+    if config.ca_cert:
+        ca_path = str(config.ca_cert)
+        env["REQUESTS_CA_BUNDLE"] = ca_path
+        env["SSL_CERT_FILE"] = ca_path
 
     # Protect credentials: temp cli.toml not --password on argv (plumbing#457).
     pulp_cfg_path = _write_pulp_config(config)
