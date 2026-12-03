@@ -27,7 +27,7 @@ RUN pip3.12 wheel --wheel-dir=/export/wheels '.[kerberos]'
 
 
 # Build the final image using task-runner which includes oras and other Tekton tooling
-FROM quay.io/konflux-ci/task-runner:1.5.0
+FROM quay.io/konflux-ci/task-runner:1.8.1
 
 LABEL \
     name="slan-cuan" \
