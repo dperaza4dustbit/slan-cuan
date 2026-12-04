@@ -169,7 +169,9 @@ def _write_pulp_config(config: PulpConfig) -> Path | None:
     if config.domain:
         lines.append(f'domain = "{_toml_escape(config.domain)}"')
     if config.username:
-        lines.append(f'username = "{_toml_escape(config.username)}"')
+        lines.append(  # lgtm[py/clear-text-storage-sensitive-data]
+            f'username = "{_toml_escape(config.username)}"'
+        )
     if config.password:
         lines.append(  # lgtm[py/clear-text-storage-sensitive-data]
             f'password = "{_toml_escape(config.password)}"'
@@ -181,7 +183,9 @@ def _write_pulp_config(config: PulpConfig) -> Path | None:
         pulp_dir = tmpdir / "pulp"
         pulp_dir.mkdir(mode=0o700, exist_ok=True)
         cfg_path = pulp_dir / "cli.toml"
-        cfg_path.write_text(content, encoding="utf-8")
+        cfg_path.write_text(
+            content, encoding="utf-8"
+        )  # lgtm[py/clear-text-storage-sensitive-data]
         os.chmod(cfg_path, 0o600)
     except OSError:
         # Best-effort cleanup on failure
