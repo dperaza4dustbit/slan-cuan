@@ -44,10 +44,10 @@ class TestGlobalArgs:
         """Base URL, domain mapped; credentials go to config, not argv."""
         cfg = _cfg()
         args = _global_args(cfg)
-        assert "--base-url" in args
-        assert "https://packages.redhat.com" in args
-        assert "--domain" in args
-        assert "lightwell" in args
+        base_url_idx = args.index("--base-url")
+        assert args[base_url_idx + 1] == "https://packages.redhat.com"
+        domain_idx = args.index("--domain")
+        assert args[domain_idx + 1] == "lightwell"
         # Credentials protected via temp cli.toml (plumbing#457), not argv.
         assert "--username" not in args
         assert "--password" not in args
@@ -57,15 +57,18 @@ class TestGlobalArgs:
     def test_credentials_in_config_not_argv(self, tmp_path: Path) -> None:
         """Username/password written to temp cli.toml, not argv."""
         cfg = _cfg(username="user", password="s3cr3t")
-        path = _write_pulp_config(cfg)
-        assert path is not None
+        cfg_dir = _write_pulp_config(cfg)
+        assert cfg_dir is not None
         try:
-            assert path.stat().st_mode & 0o777 == 0o600
-            content = path.read_text()
+            cfg_file = cfg_dir / "pulp" / "cli.toml"
+            assert cfg_file.stat().st_mode & 0o777 == 0o600
+            content = cfg_file.read_text()
             assert 'username = "user"' in content
             assert 'password = "s3cr3t"' in content
         finally:
-            path.unlink(missing_ok=True)
+            import shutil as _shutil
+
+            _shutil.rmtree(cfg_dir, ignore_errors=True)
         # No base_url/domain/creds → no file.
         cfg2 = PulpConfig(
             base_url="",
@@ -87,14 +90,16 @@ class TestGlobalArgs:
             username=None,
             password=None,
         )
-        path = _write_pulp_config(cfg)
-        assert path is not None
+        cfg_dir = _write_pulp_config(cfg)
+        assert cfg_dir is not None
         try:
-            content = path.read_text()
+            content = (cfg_dir / "pulp" / "cli.toml").read_text()
             assert 'api_root = "/api/pulp/"' in content
             assert 'base_url = "https://packages.redhat.com"' in content
         finally:
-            path.unlink(missing_ok=True)
+            import shutil as _shutil
+
+            _shutil.rmtree(cfg_dir, ignore_errors=True)
 
     def test_toml_escaping(self) -> None:
         """Backslashes and quotes escaped; control chars rejected (issue #1)."""
@@ -113,14 +118,16 @@ class TestGlobalArgs:
             username="u",
             password='p\\a"b',
         )
-        path = _write_pulp_config(cfg)
-        assert path is not None
+        cfg_dir = _write_pulp_config(cfg)
+        assert cfg_dir is not None
         try:
-            content = path.read_text()
+            content = (cfg_dir / "pulp" / "cli.toml").read_text()
             # Should contain properly escaped password
             assert 'password = "p\\\\a\\"b"' in content
         finally:
-            path.unlink(missing_ok=True)
+            import shutil as _shutil
+
+            _shutil.rmtree(cfg_dir, ignore_errors=True)
         # Newline must be rejected
         with pytest.raises(PulpError, match="control character"):
             _toml_escape("a\nb")

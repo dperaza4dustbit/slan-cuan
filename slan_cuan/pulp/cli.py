@@ -1,11 +1,13 @@
-"""Pulp CLI wrapper for Pulp operations (orphan → associate).
+"""Hosted-pulp CLI wrapper for Pulp operations (orphan → associate).
 
-Provides a thin subprocess wrapper over the ``hosted-pulp`` (or
-compatible ``pulp``) binary that mirrors the ``PulpConfig`` +
-``PulpClient`` pattern used for Java but uses curated commands
-(``python content upload``, ``python repository modify --wait``, etc.).
-The CLI handles name-based lookups and task polling; this module only
-builds the invocation and parses ``--output json``.
+Provides a thin subprocess wrapper over the ``hosted-pulp`` binary that
+mirrors the ``PulpConfig`` + ``PulpClient`` pattern used for Java but
+uses curated ``hosted-pulp`` commands (``python content upload``,
+``python repository modify --wait``, etc.). The CLI handles name-based
+lookups and task polling; this module only builds the invocation and
+parses ``--output json``. It targets ``hosted-pulp`` (not upstream
+``pulp 0.41.2``); flag names and ``--config`` vs ``PULP_CLI_CONFIG``
+handling differ from upstream.
 """
 
 from __future__ import annotations
@@ -38,12 +40,15 @@ def _global_args(
     timeout: float | None = None,
     output: str = "json",
 ) -> list[str]:
-    """Build global flags for ``pulp`` from ``PulpConfig``.
+    """Build global flags for ``hosted-pulp`` from ``PulpConfig``.
 
     Only ``tbr`` auth is supported. Credentials are written to a
-    temporary ``cli.toml`` (mode 0600) and passed via the process
-    environment so ``--password`` never appears on the argv — see
-    calungaproject/plumbing#457 for the same fix.
+    temporary ``cli.toml`` (mode 0600) under a temp ``XDG_CONFIG_HOME``
+    so ``--password`` never appears on the argv — see
+    calungaproject/plumbing#457. This wrapper targets ``hosted-pulp``
+    (not upstream ``pulp`` `0.41.2`); flags ``--output``, ``--wait``,
+    ``--wait-timeout``, ``--sha256``/``--pulp-labels`` etc. are
+    ``hosted-pulp``-specific.
 
     ``cert`` auth raises ``PulpError`` until a ``cli.toml``-based flow
     that carries ``client_cert``/``client_key`` is added.
@@ -132,27 +137,31 @@ def _toml_escape(value: str) -> str:
 
 
 def _write_pulp_config(config: PulpConfig) -> Path | None:
-    """Write a temporary pulp ``cli.toml`` for connection config.
+    """Write a temporary ``hosted-pulp`` ``cli.toml`` for connection config.
 
-    Returns the temp path (caller must unlink it), or ``None`` when no
-    relevant fields are present. File is created with mode 0600. This
-    mirrors plumbing's ``pulp-upload`` credential protection (plumbing#457)
-    — credentials on argv would be visible in ``/proc/<pid>/cmdline``.
+    Returns the temp ``XDG_CONFIG_HOME`` directory (containing
+    ``pulp/cli.toml``) that the caller must remove, or ``None`` when no
+    relevant fields are present. ``pulp/cli.toml`` is created with mode
+    0600 and the directory with 0700. This mirrors plumbing's
+    ``pulp-upload`` credential protection (plumbing#457) — credentials on
+    argv would be visible in ``/proc/<pid>/cmdline``. Unlike upstream
+    ``pulp`` (``--config``), ``hosted-pulp`` reads
+    ``$XDG_CONFIG_HOME/pulp/cli.toml`` (verified against the installed
+    binary), so we set ``XDG_CONFIG_HOME`` in ``run_hosted_pulp`` rather
+    than ``PULP_CLI_CONFIG``.
 
-    The config uses the pulp-cli/hosted-pulp ``cli.toml`` format
-    (``[cli]`` section with ``base_url``, ``api_root``, ``username``,
-    ``password``, ``domain``) and is consumed via the ``PULP_CLI_CONFIG``
-    env var, matching the hosted-pulp ``cli.toml`` location
-    ``~/.config/pulp/cli.toml``. ``api_root`` is set unconditionally when
-    ``base_url`` is present so the pulp-cli default ``/pulp/`` doesn't mask
-    Red Hat Pulp's ``/api/pulp/`` (review #3).
+    The config uses the ``cli.toml`` format (``[cli]`` section with
+    ``base_url``, ``api_root``, ``username``, ``password``, ``domain``).
+    ``api_root`` is set unconditionally when ``base_url`` is present so the
+    CLI default ``/pulp/`` doesn't mask Red Hat Pulp's ``/api/pulp/``
+    (review #3).
 
     """
     if not any(
         [config.base_url, config.domain, config.username, config.password]
     ):
         return None
-    # Minimal cli.toml; hosted-pulp and pulp-cli both read this format.
+    # Minimal cli.toml; hosted-pulp reads $XDG_CONFIG_HOME/pulp/cli.toml.
     lines: list[str] = ["[cli]"]
     if config.base_url:
         lines.append(f'base_url = "{_toml_escape(config.base_url)}"')
@@ -164,13 +173,21 @@ def _write_pulp_config(config: PulpConfig) -> Path | None:
     if config.password:
         lines.append(f'password = "{_toml_escape(config.password)}"')
     content = "\n".join(lines) + "\n"
-    fd, path = tempfile.mkstemp(prefix="pulp-cli-", suffix=".toml")
+    tmpdir = Path(tempfile.mkdtemp(prefix="pulp-cli-"))
     try:
-        os.chmod(path, 0o600)
-        os.write(fd, content.encode())
-    finally:
-        os.close(fd)
-    return Path(path)
+        os.chmod(tmpdir, 0o700)
+        pulp_dir = tmpdir / "pulp"
+        pulp_dir.mkdir(mode=0o700, exist_ok=True)
+        cfg_path = pulp_dir / "cli.toml"
+        cfg_path.write_text(content, encoding="utf-8")
+        os.chmod(cfg_path, 0o600)
+    except OSError:
+        # Best-effort cleanup on failure
+        import shutil as _shutil
+
+        _shutil.rmtree(tmpdir, ignore_errors=True)
+        raise
+    return tmpdir
 
 
 def run_hosted_pulp(
@@ -184,14 +201,21 @@ def run_hosted_pulp(
     timeout: float | None = None,
     extra_env: dict[str, str] | None = None,
 ) -> dict[str, object] | str:
-    """Run the Pulp CLI (``hosted-pulp`` or compatible ``pulp``) binary.
+    """Run the ``hosted-pulp`` CLI.
 
     Credentials are protected via a temporary ``cli.toml`` (mode 0600)
-    rather than ``--password`` on argv. ``XDG_CACHE_HOME`` is defaulted
-    to ``/tmp/pulp-cli-cache`` when unset, matching
-    calungaproject/plumbing#464 — production containers can run with
-    ``HOME=/`` where pulp-glue would otherwise try to write to
+    under a temp ``XDG_CONFIG_HOME`` rather than ``--password`` on argv
+    (``hosted-pulp`` does not honor ``PULP_CLI_CONFIG`` — verified against
+    the installed binary; it reads ``$XDG_CONFIG_HOME/pulp/cli.toml``).
+    ``XDG_CACHE_HOME`` is defaulted to ``/tmp/pulp-cli-cache`` when unset,
+    matching calungaproject/plumbing#464 — production containers can run
+    with ``HOME=/`` where pulp-glue would otherwise try to write to
     ``/.cache/squeezer``.
+
+    This wrapper targets ``hosted-pulp`` (not upstream ``pulp 0.41.2``);
+    flags ``--output``/``--wait``/``--wait-timeout``/``--sha256``/
+    ``--pulp-labels``/``--attestations`` and ``python repository modify``
+    are ``hosted-pulp``-specific.
 
     Args:
         *cli_args: Curated subcommand and flags (e.g. ``python content upload``).
@@ -238,12 +262,14 @@ def run_hosted_pulp(
         env["REQUESTS_CA_BUNDLE"] = ca_path
         env["SSL_CERT_FILE"] = ca_path
 
-    # Protect credentials: temp cli.toml not --password on argv (plumbing#457).
-    pulp_cfg_path = _write_pulp_config(config)
-    if pulp_cfg_path:
-        # Both pulp-cli and hosted-pulp honor this env var / config path.
-        env["PULP_CLI_CONFIG"] = str(pulp_cfg_path)
-        # Some distributions also read XDG_CONFIG_HOME; keep HOME out of it.
+    # Protect credentials: temp XDG_CONFIG_HOME/pulp/cli.toml not --password
+    # on argv (hosted-pulp does not honor PULP_CLI_CONFIG; it reads
+    # $XDG_CONFIG_HOME/pulp/cli.toml, verified against the installed binary).
+    pulp_cfg_dir = _write_pulp_config(config)
+    if pulp_cfg_dir:
+        # Preserve caller's XDG_CONFIG_HOME if they set it via extra_env,
+        # but our temp dir takes precedence for credentials/api_root.
+        env["XDG_CONFIG_HOME"] = str(pulp_cfg_dir)
 
     try:
         result = subprocess.run(
@@ -254,9 +280,11 @@ def run_hosted_pulp(
             check=False,
         )
     finally:
-        if pulp_cfg_path:
+        if pulp_cfg_dir:
+            import shutil as _shutil
+
             try:
-                pulp_cfg_path.unlink()
+                _shutil.rmtree(pulp_cfg_dir, ignore_errors=True)
             except OSError:
                 pass
 
