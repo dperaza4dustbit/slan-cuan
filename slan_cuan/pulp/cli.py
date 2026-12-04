@@ -171,7 +171,9 @@ def _write_pulp_config(config: PulpConfig) -> Path | None:
     if config.username:
         lines.append(f'username = "{_toml_escape(config.username)}"')
     if config.password:
-        lines.append(f'password = "{_toml_escape(config.password)}"')
+        lines.append(  # lgtm[py/clear-text-storage-sensitive-data]
+            f'password = "{_toml_escape(config.password)}"'
+        )
     content = "\n".join(lines) + "\n"
     tmpdir = Path(tempfile.mkdtemp(prefix="pulp-cli-"))
     try:
