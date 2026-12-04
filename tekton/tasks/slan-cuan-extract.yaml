@@ -84,8 +84,7 @@ spec:
         mountPath: /mnt/trusted-ca
         readOnly: true
     securityContext:
-      runAsNonRoot: true
-      readOnlyRootFilesystem: false
+      runAsUser: 1001
     # env:
     #   - name: REQUESTS_CA_BUNDLE
     #     value: /etc/pki/tls/cert.pem
