@@ -129,7 +129,9 @@ spec:
       description: >-
         K8s Secret name containing client certificate for entitlement cert
         auth (keys: tls.crt, tls.key). Only used when PULP_AUTH_TYPE=cert.
-      default: ""
+        The default is a placeholder name, not empty: the volume below is
+        optional, but Kubernetes rejects an empty secretName at pod creation.
+      default: "pulp-client-cert-unset"
     - name: PULP_CLIENT_CERT_PATH
       type: string
       description: Path to the client certificate file inside the mounted secret.
