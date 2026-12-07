@@ -29,6 +29,8 @@ from slan_cuan.pulp.models import NpmContentUnit
 _REPO_HREF = "/api/v3/repositories/npm/npm/abc/"
 _REPO_VERSION_HREF = "/api/v3/repositories/npm/npm/abc/versions/5/"
 
+_AUTH_FILE = Path("/nonexistent/registry-auth.json")
+
 _BASE_ARGS = [
     "javascript",
     "upload",
@@ -111,6 +113,12 @@ def mocks():
         publish_sbom = stack.enter_context(
             patch("slan_cuan.javascript.upload.publish_sbom")
         )
+        auth_file = stack.enter_context(
+            patch(
+                "slan_cuan.javascript.upload.snapshot_auth_file",
+                return_value=_AUTH_FILE,
+            )
+        )
 
         client.find_by_name_version.return_value = None
         client.upload_content.return_value = NpmContentUnit(
@@ -130,6 +138,7 @@ def mocks():
             sign=sign,
             publish_attestation=publish_attestation,
             publish_sbom=publish_sbom,
+            auth_file=auth_file,
         )
 
 
@@ -481,6 +490,8 @@ class TestUploadCommand:
         assert (
             pub_kwargs["attestation_image_prefix"] == "quay.io/foo/attestations"
         )
+        mocks.auth_file.assert_called_once_with("quay.io/foo/attestations")
+        assert pub_kwargs["auth_file"] == _AUTH_FILE
         mocks.publish_sbom.assert_called_once()
         sbom_kwargs = mocks.publish_sbom.call_args.kwargs
         assert sbom_kwargs["sbom_image_prefix"] == "quay.io/foo/attestations"
@@ -527,6 +538,49 @@ class TestUploadCommand:
         assert result.exit_code != 0
         mocks.read_metadata.assert_not_called()
         mocks.client_cls.assert_not_called()
+
+    def test_upload_without_prefix_does_not_resolve_registry_auth(
+        self, runner: CliRunner, tmp_path: Path, mocks: SimpleNamespace
+    ) -> None:
+        """No attestation prefix means no select-oci-auth call."""
+        files_dir = tmp_path / "files"
+        _touch_tgz(files_dir, "pkg-1.0.0.tgz")
+        mocks.read_metadata.return_value = ("pkg", "1.0.0")
+
+        result = runner.invoke(main, [*_BASE_ARGS, "--files-dir", str(files_dir)])
+
+        assert result.exit_code == 0, result.output
+        mocks.auth_file.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "cred_args",
+        [
+            [],
+            ["--pulp-username", "user"],
+            ["--pulp-username", "user", "--pulp-password", "  "],
+            ["--pulp-password", "pass"],
+        ],
+    )
+    def test_upload_tbr_missing_credentials_fails_before_processing(
+        self,
+        runner: CliRunner,
+        tmp_path: Path,
+        mocks: SimpleNamespace,
+        cred_args: list[str],
+    ) -> None:
+        """TBR auth with a missing/empty username or password fails closed."""
+        files_dir = tmp_path / "files"
+        _touch_tgz(files_dir, "pkg-1.0.0.tgz")
+        args = [a for a in _BASE_ARGS[:-4]]
+
+        result = runner.invoke(
+            main, [*args, *cred_args, "--files-dir", str(files_dir)]
+        )
+
+        assert result.exit_code != 0
+        assert "credentials missing or empty" in result.output
+        mocks.client_cls.assert_not_called()
+        mocks.sign.assert_not_called()
 
     def test_upload_prefix_without_sbom_repository_url_fails_fast(
         self, runner: CliRunner, tmp_path: Path, mocks: SimpleNamespace

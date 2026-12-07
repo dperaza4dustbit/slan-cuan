@@ -167,7 +167,10 @@ spec:
       default: files
     - name: ociArtifactExpiresAfter
       type: string
-      description: Expiration date for the trusted artifacts created
+      description: >-
+        Accepted for pipeline compatibility only; not applied. The legacy
+        upload task exported it as IMAGE_EXPIRES_AFTER but never used it, and
+        applying a short expiry to published attestations would delete them.
       default: "1d"
     - name: orasOptions
       description: oras options to pass to Trusted Artifacts calls

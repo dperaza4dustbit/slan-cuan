@@ -23,7 +23,7 @@ from slan_cuan.javascript.closure_model import (
     node_key,
 )
 from slan_cuan.javascript.metadata import read_package_metadata
-from slan_cuan.javascript.sbom import publish_sbom
+from slan_cuan.javascript.sbom import publish_sbom, snapshot_auth_file
 from slan_cuan.models import GlobalContext
 from slan_cuan.oci import OrasError
 from slan_cuan.pulp import FILE_REPO_API_PATH_TEMPLATE, PulpConfig, PulpError
@@ -263,6 +263,7 @@ def _publish_attestation_if_present(
     *,
     attestation_prefix: str,
     require_attestations: bool,
+    registry_auth_file: Path | None,
     verbose: bool,
 ) -> bool:
     """Publish a package's attestation OCI artifact if its .att exists.
@@ -296,6 +297,7 @@ def _publish_attestation_if_present(
             predicate_type=DEFAULT_ATTESTATION_PREDICATE_TYPE,
             name=name,
             version=version,
+            auth_file=registry_auth_file,
             verbose=verbose,
         )
     except (PulpError, OrasError) as e:
@@ -381,6 +383,7 @@ def _process_one(
     build_type: str,
     builder_id: str,
     release_time: str | None,
+    registry_auth_file: Path | None,
     verbose: bool,
 ) -> str:
     """Process one .tgz: exists-check, skip/replace/upload, attestation, SBOM.
@@ -411,6 +414,7 @@ def _process_one(
             build_type=build_type,
             builder_id=builder_id,
             release_time=release_time,
+            registry_auth_file=registry_auth_file,
             verbose=verbose,
         )
     except click.ClickException as e:
@@ -441,6 +445,7 @@ def _process_one_inner(
     build_type: str,
     builder_id: str,
     release_time: str | None,
+    registry_auth_file: Path | None,
     verbose: bool,
 ) -> str:
     name, version = read_package_metadata(tgz_path)
@@ -459,6 +464,7 @@ def _process_one_inner(
             version,
             attestation_prefix=attestation_prefix or "",
             require_attestations=require_attestations,
+            registry_auth_file=registry_auth_file,
             verbose=verbose,
         ):
             return False
@@ -847,74 +853,97 @@ def upload(
         )
         return
 
-    if attestation_prefix:
-        click.echo(
-            f"Generating npm package attestations (prefix={attestation_prefix})"
+    # Credentials check runs after the dry-run exit so previews need no secrets.
+    # Fail closed like the legacy task (which required both secret files).
+    if pulp_auth_type.lower() == "tbr" and not (
+        (pulp_username or "").strip() and (pulp_password or "").strip()
+    ):
+        raise click.ClickException(
+            "Pulp credentials missing or empty: --pulp-username and "
+            "--pulp-password are required for --pulp-auth-type=tbr"
         )
-        for tgz_path in tgz_files:
-            sign_package(
-                tgz_path,
-                predicate_type=DEFAULT_ATTESTATION_PREDICATE_TYPE,
-                build_type=build_type,
-                builder_id=builder_id,
-                cosign_key_path=cosign_key_path,
-                cosign_secret_dir=cosign_secret_dir,
-                release_time=release_time,
-                require_attestations=require_attestations,
-            )
 
-    ca_cert = ctx.ca_cert if ctx.ca_cert and ctx.ca_cert.exists() else None
-    config = PulpConfig(
-        base_url=pulp_url,
-        verify_ssl=not insecure,
-        ca_cert=ca_cert,
-        domain=pulp_domain,
-        auth_type=pulp_auth_type,
-        username=pulp_username,
-        password=pulp_password,
-        client_cert=pulp_client_cert,
-        client_key=pulp_client_key,
-        task_timeout=pulp_task_timeout,
-        max_total_task_timeout=pulp_max_total_task_timeout,
-        custom_headers=parse_custom_headers(pulp_custom_headers),
-        verbose=ctx.verbose,
+    # Registry auth for the attestation push, same multi-auth selection the
+    # legacy task did via select-oci-auth + --registry-config.
+    registry_auth_file = (
+        snapshot_auth_file(attestation_prefix) if attestation_prefix else None
     )
+    try:
+        if attestation_prefix:
+            click.echo(
+                "Generating npm package attestations "
+                f"(prefix={attestation_prefix})"
+            )
+            for tgz_path in tgz_files:
+                sign_package(
+                    tgz_path,
+                    predicate_type=DEFAULT_ATTESTATION_PREDICATE_TYPE,
+                    build_type=build_type,
+                    builder_id=builder_id,
+                    cosign_key_path=cosign_key_path,
+                    cosign_secret_dir=cosign_secret_dir,
+                    release_time=release_time,
+                    require_attestations=require_attestations,
+                )
 
-    uploaded: list[Path] = []
-    skipped: list[Path] = []
-    failed: list[Path] = []
-
-    with PulpNpmClient(config, pulp_repository) as client:
-        file_repo_href = (
-            _resolve_file_repository_href(client, config, pulp_file_repository)
-            if pulp_file_repository
-            else None
+        ca_cert = ctx.ca_cert if ctx.ca_cert and ctx.ca_cert.exists() else None
+        config = PulpConfig(
+            base_url=pulp_url,
+            verify_ssl=not insecure,
+            ca_cert=ca_cert,
+            domain=pulp_domain,
+            auth_type=pulp_auth_type,
+            username=pulp_username,
+            password=pulp_password,
+            client_cert=pulp_client_cert,
+            client_key=pulp_client_key,
+            task_timeout=pulp_task_timeout,
+            max_total_task_timeout=pulp_max_total_task_timeout,
+            custom_headers=parse_custom_headers(pulp_custom_headers),
+            verbose=ctx.verbose,
         )
 
-        for tgz_path in tgz_files:
-            status = _process_one(
-                client,
-                config,
-                tgz_path,
-                pulp_repository=pulp_repository,
-                file_repo_href=file_repo_href,
-                allow_content_replace=allow_content_replace,
-                attestation_prefix=attestation_prefix,
-                require_attestations=require_attestations,
-                images_txt=images_txt,
-                sbom_cache_dir=sbom_cache_dir,
-                sbom_repository_url=sbom_repository_url,
-                cosign_key_path=cosign_key_path,
-                cosign_secret_dir=cosign_secret_dir,
-                build_type=build_type,
-                builder_id=builder_id,
-                release_time=release_time,
-                verbose=ctx.verbose,
-            )
-            {"uploaded": uploaded, "skipped": skipped, "failed": failed}[
-                status
-            ].append(tgz_path)
+        uploaded: list[Path] = []
+        skipped: list[Path] = []
+        failed: list[Path] = []
 
+        with PulpNpmClient(config, pulp_repository) as client:
+            file_repo_href = (
+                _resolve_file_repository_href(
+                    client, config, pulp_file_repository
+                )
+                if pulp_file_repository
+                else None
+            )
+
+            for tgz_path in tgz_files:
+                status = _process_one(
+                    client,
+                    config,
+                    tgz_path,
+                    pulp_repository=pulp_repository,
+                    file_repo_href=file_repo_href,
+                    allow_content_replace=allow_content_replace,
+                    attestation_prefix=attestation_prefix,
+                    require_attestations=require_attestations,
+                    images_txt=images_txt,
+                    sbom_cache_dir=sbom_cache_dir,
+                    sbom_repository_url=sbom_repository_url,
+                    cosign_key_path=cosign_key_path,
+                    cosign_secret_dir=cosign_secret_dir,
+                    build_type=build_type,
+                    builder_id=builder_id,
+                    release_time=release_time,
+                    registry_auth_file=registry_auth_file,
+                    verbose=ctx.verbose,
+                )
+                {"uploaded": uploaded, "skipped": skipped, "failed": failed}[
+                    status
+                ].append(tgz_path)
+
+    finally:
+        if registry_auth_file is not None:
+            registry_auth_file.unlink(missing_ok=True)
     _print_summary(uploaded, skipped, failed)
 
     if failed:
