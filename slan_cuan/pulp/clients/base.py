@@ -731,43 +731,26 @@ class PulpClientBase:
         )
 
     def set_labels(self, href: str, labels: dict[str, str]) -> None:
-        """Set multiple labels on a Pulp resource in a single write.
+        """Set multiple labels on a Pulp resource.
 
-        Pulp's ``set_label/`` action only accepts one key/value pair per
-        call. The resource's ``pulp_labels`` field itself accepts a full
-        dict, so this reads the current labels, merges in the given ones,
-        and writes the merged dict back with one PATCH -- two requests
-        total instead of one ``set_label`` POST per key.
-
-        This read-modify-write is not atomic: a label written by a
-        concurrent caller between the GET and the PATCH here is clobbered.
-        Only use this for keys that are exclusively owned by one writer at
-        this point in the flow. For labels that may be written
-        concurrently or need compare-and-swap, use ``set_label`` instead,
-        whose ``set_label/`` action is a server-side atomic upsert of a
-        single key.
+        Writes each key with the server-side atomic ``set_label/`` upsert
+        action, one POST per key. A ``PATCH`` of ``pulp_labels`` is not used:
+        Pulp content units are immutable and answer ``405 Method "PATCH"
+        not allowed``, while ``set_label/`` works on content, repositories
+        and distributions alike. Keys not in ``labels`` are left untouched
+        and concurrent writers of other keys are never clobbered.
 
         Args:
             href: The pulp_href of the resource.
             labels: Mapping of label keys to values to set.
 
         Raises:
-            PulpError: If the GET or PATCH request fails.
+            PulpError: If any ``set_label/`` request fails. Keys written
+                before the failure stay written.
 
         """
-        if not labels:
-            return
-
-        current_labels = self.get_labels(href)
-        merged_labels = {**current_labels, **labels}
-
-        self._request(
-            "PATCH",
-            href,
-            "Set labels",
-            json={"pulp_labels": merged_labels},
-            headers=self._config.custom_headers or None,
-        )
+        for key, value in labels.items():
+            self.set_label(href, key, value)
 
     def list_content(
         self, list_url: str, **filters: str

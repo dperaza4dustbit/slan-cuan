@@ -1283,23 +1283,15 @@ class TestLabels:
 
         assert captured_headers.get("x-task-diagnostics") == "pyinstrument"
 
-    def test_set_labels_merges_and_patches_once(self) -> None:
-        """set_labels GETs current labels, merges, and PATCHes once."""
-        captured_requests = []
-        captured_payload = None
+    def test_set_labels_posts_set_label_once_per_key(self) -> None:
+        """set_labels uses the set_label/ action per key, never PATCH."""
+        captured: list[tuple[str, str, dict]] = []
 
         def handler(request: httpx.Request) -> httpx.Response:
-            nonlocal captured_payload
-            captured_requests.append(request.method)
-            if request.method == "GET":
-                return httpx.Response(
-                    200,
-                    json={"pulp_labels": {"existing": "kept"}},
-                )
-            if request.method == "PATCH":
-                captured_payload = json.loads(request.content)
-                return httpx.Response(200, json={})
-            return httpx.Response(404)
+            captured.append(
+                (request.method, request.url.path, json.loads(request.content))
+            )
+            return httpx.Response(200, json={})
 
         transport = httpx.MockTransport(handler)
         config = PulpConfig(
@@ -1313,15 +1305,13 @@ class TestLabels:
             transport=transport, base_url="https://pulp.example.com"
         )
 
-        client.set_labels(
-            "/api/v3/repositories/maven/maven/uuid/",
-            {"a": "1", "b": "2"},
-        )
+        href = "/api/v3/content/npm/packages/uuid/"
+        client.set_labels(href, {"a": "1", "b": "2"})
 
-        assert captured_requests == ["GET", "PATCH"]
-        assert captured_payload == {
-            "pulp_labels": {"existing": "kept", "a": "1", "b": "2"}
-        }
+        assert captured == [
+            ("POST", f"{href}set_label/", {"key": "a", "value": "1"}),
+            ("POST", f"{href}set_label/", {"key": "b", "value": "2"}),
+        ]
 
     def test_set_labels_with_empty_dict_makes_no_requests(self) -> None:
         """set_labels is a no-op when given an empty labels dict."""
@@ -1343,22 +1333,17 @@ class TestLabels:
             transport=transport, base_url="https://pulp.example.com"
         )
 
-        client.set_labels("/api/v3/repositories/maven/maven/uuid/", {})
+        client.set_labels("/api/v3/content/npm/packages/uuid/", {})
 
         assert captured_requests == []
 
     def test_set_labels_sends_custom_headers(self) -> None:
-        """set_labels attaches custom_headers to the PATCH request."""
-        captured_headers: dict[str, str] = {}
+        """set_labels attaches custom_headers to each set_label/ request."""
+        captured_headers: list[dict[str, str]] = []
 
         def handler(request: httpx.Request) -> httpx.Response:
-            nonlocal captured_headers
-            if request.method == "GET":
-                return httpx.Response(200, json={"pulp_labels": {}})
-            if request.method == "PATCH":
-                captured_headers = dict(request.headers)
-                return httpx.Response(200, json={})
-            return httpx.Response(404)
+            captured_headers.append(dict(request.headers))
+            return httpx.Response(200, json={})
 
         transport = httpx.MockTransport(handler)
         config = PulpConfig(
@@ -1373,9 +1358,38 @@ class TestLabels:
             transport=transport, base_url="https://pulp.example.com"
         )
 
-        client.set_labels("/api/v3/repositories/maven/maven/uuid/", {"k": "v"})
+        client.set_labels(
+            "/api/v3/content/npm/packages/uuid/", {"k": "v", "k2": "v2"}
+        )
 
-        assert captured_headers.get("x-task-diagnostics") == "pyinstrument"
+        assert len(captured_headers) == 2
+        assert all(
+            h.get("x-task-diagnostics") == "pyinstrument"
+            for h in captured_headers
+        )
+
+    def test_set_labels_propagates_405_from_set_label(self) -> None:
+        """A failing set_label/ call surfaces as PulpError with its status."""
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(405, json={"detail": "not allowed"})
+
+        transport = httpx.MockTransport(handler)
+        config = PulpConfig(
+            base_url="https://pulp.example.com",
+            verify_ssl=True,
+            username="testuser",
+            password="testpass",
+        )
+        client = PulpMavenClient(config, "test-dist")
+        client._client = httpx.Client(
+            transport=transport, base_url="https://pulp.example.com"
+        )
+
+        with pytest.raises(PulpError) as exc_info:
+            client.set_labels("/api/v3/content/npm/packages/uuid/", {"k": "v"})
+
+        assert exc_info.value.status_code == 405
 
 
 class TestListContent:
