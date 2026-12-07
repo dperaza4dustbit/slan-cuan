@@ -5,11 +5,11 @@ as orphan content, then associates them to the Python repository in one
 ``python repository modify --wait``. Mirrors ``java/publish.py`` UX but
 is CLI-backed via ``slan_cuan.pulp.cli`` (``PULP_BIN``).
 
-Discovery uses ``slan_cuan.python.pypi.is_distribution_filename`` and
-``get_base_artifact_filename`` so sidecars (``.asc``, ``.sha256`` etc.)
-are never separate content units. ``chains-provenance/`` and
-``PULP_MANIFEST`` are skipped. Attestations (PEP 740) are deferred —
-``--attestations`` wiring is allowed but empty today.
+Discovery uses ``slan_cuan.python.pypi.is_distribution_filename`` so
+sidecars (``.asc``, ``.sha256`` etc.) are never separate content units.
+``chains-provenance/`` and ``PULP_MANIFEST`` are skipped. Attestations
+(PEP 740) are deferred — ``--attestations`` wiring is allowed but empty
+today.
 """
 
 from __future__ import annotations
@@ -74,15 +74,16 @@ class PythonBuildOutput:
                 continue
             if p.name == "PULP_MANIFEST":
                 continue
-            # Only distribution-shaped files are uploadable; sidecars are
-            # stripped via get_base_artifact_filename to test shape.
+            # Only distribution-shaped files are uploadable (sidecars handled
+            # by is_distribution_filename).
             if not is_distribution_filename(p.name):
                 continue
             # Verify the base file isn't a sidecar of a non-distribution?
             # Already covered: is_distribution_filename handles sidecars.
             try:
                 sha256 = compute_checksum(p, "sha256")
-            except OSError:
+            except OSError as e:
+                click.echo(f"Warning: cannot checksum {rel}: {e}")
                 continue
             artifacts.append(
                 PythonArtifact(
@@ -174,6 +175,7 @@ def _upload_to_pulp_via_cli(
     pulp_python_repository: str,
     pulp_labels: dict[str, str],
     upload_workers: int,
+    allow_empty: bool = False,
 ) -> tuple[PublishResult, int, int]:
     """Upload orphans and associate via ``hosted-pulp`` CLI."""
     from slan_cuan.pulp.cli import modify_python_repository, upload_python_content
@@ -192,7 +194,13 @@ def _upload_to_pulp_via_cli(
             uploadable.append(artifact)
 
     if not uploadable:
-        # No uploads, still produce a result with zero counts
+        if not allow_empty and skipped == 0:
+            # No distributions at all — likely an extract-filter regression.
+            raise click.ClickException(
+                f"No Python distributions found in {build.files_dir}; "
+                f"refusing to publish empty set (use --allow-empty to allow)"
+            )
+        # Only missing-file skips or --allow-empty → produce zero-upload result
         publish_result = PublishResult(
             pulp_url=pulp_url,
             distribution=pulp_python_repository,
@@ -221,6 +229,7 @@ def _upload_to_pulp_via_cli(
             click.echo(f"  -> {href}")
         return href
 
+    upload_failed = 0
     with ThreadPoolExecutor(max_workers=upload_workers) as executor:
         futures = {executor.submit(_upload_one, a): a for a in uploadable}
         for fut in as_completed(futures):
@@ -235,9 +244,16 @@ def _upload_to_pulp_via_cli(
                     f" {artifact.relative_path}; continuing with the"
                     " publish loop."
                 )
+                skipped += 1
+                upload_failed += 1
                 continue
             content_hrefs.append(href)
             uploaded += 1
+
+    if upload_failed > 0:
+        raise click.ClickException(
+            f"{upload_failed} upload(s) failed with 503; failing publish"
+        )
 
     repository_version = None
     if content_hrefs:
@@ -277,12 +293,14 @@ def _upload_to_pulp_via_cli(
     "--pulp-url",
     required=True,
     type=str,
+    envvar="SLAN_CUAN_PYTHON_PUBLISH_PULP_URL",
     help="Pulp instance base URL (e.g. https://pulp.example.com).",
 )
 @click.option(
     "--pulp-python-repository",
     required=True,
     type=str,
+    envvar="SLAN_CUAN_PYTHON_PUBLISH_PULP_PYTHON_REPOSITORY",
     help="Pulp Python repository name for artifact upload.",
 )
 @click.option(
@@ -290,18 +308,21 @@ def _upload_to_pulp_via_cli(
     type=str,
     default="lightwell",
     show_default=True,
+    envvar="SLAN_CUAN_PYTHON_PUBLISH_PULP_DOMAIN",
     help="Pulp domain for hosted content API (e.g. 'lightwell').",
 )
 @click.option(
     "--files-dir",
     required=True,
     type=click.Path(path_type=Path),
+    envvar="SLAN_CUAN_PYTHON_PUBLISH_FILES_DIR",
     help="Directory with filtered Python distributions (extract-filter output).",
 )
 @click.option(
     "--snapshot-path",
     type=click.Path(path_type=Path),
     default=None,
+    envvar="SLAN_CUAN_PYTHON_PUBLISH_SNAPSHOT_PATH",
     help="Path to snapshot spec JSON (for pulp_labels source_image).",
 )
 @click.option(
@@ -315,30 +336,35 @@ def _upload_to_pulp_via_cli(
     type=click.Choice(["tbr", "cert"], case_sensitive=False),
     default="tbr",
     show_default=True,
+    envvar="SLAN_CUAN_PYTHON_PUBLISH_PULP_AUTH_TYPE",
     help="Pulp authentication method.",
 )
 @click.option(
     "--pulp-username",
     type=str,
     default=None,
+    envvar="SLAN_CUAN_PYTHON_PUBLISH_PULP_USERNAME",
     help="Username for TBR basic auth.",
 )
 @click.option(
     "--pulp-password",
     type=str,
     default=None,
+    envvar="SLAN_CUAN_PYTHON_PUBLISH_PULP_PASSWORD",
     help="Password for TBR basic auth.",
 )
 @click.option(
     "--pulp-client-cert",
     type=click.Path(dir_okay=False, path_type=Path),
     default=None,
+    envvar="SLAN_CUAN_PYTHON_PUBLISH_PULP_CLIENT_CERT",
     help="Client certificate path for entitlement cert auth.",
 )
 @click.option(
     "--pulp-client-key",
     type=click.Path(dir_okay=False, path_type=Path),
     default=None,
+    envvar="SLAN_CUAN_PYTHON_PUBLISH_PULP_CLIENT_KEY",
     help="Client key path for entitlement cert auth.",
 )
 @click.option(
@@ -346,6 +372,7 @@ def _upload_to_pulp_via_cli(
     type=click.IntRange(min=1),
     default=DEFAULT_UPLOAD_WORKERS,
     show_default=True,
+    envvar="SLAN_CUAN_PYTHON_PUBLISH_UPLOAD_WORKERS",
     help="Number of concurrent upload threads.",
 )
 @click.option(
@@ -353,7 +380,14 @@ def _upload_to_pulp_via_cli(
     type=click.FloatRange(min=1.0),
     default=2700.0,
     show_default=True,
+    envvar="SLAN_CUAN_PYTHON_PUBLISH_PULP_TASK_TIMEOUT",
     help="Maximum time in seconds to wait for Pulp tasks.",
+)
+@click.option(
+    "--allow-empty",
+    is_flag=True,
+    default=False,
+    help="Allow publishing with zero artifacts.",
 )
 @click.pass_obj
 def publish(
@@ -371,6 +405,7 @@ def publish(
     pulp_client_key: Path | None,
     upload_workers: int,
     pulp_task_timeout: float,
+    allow_empty: bool,
 ) -> None:
     """Publish Python distributions to Pulp via hosted-pulp CLI."""
     if ctx.verbose:
@@ -434,6 +469,7 @@ def publish(
         pulp_python_repository,
         pulp_labels,
         upload_workers,
+        allow_empty=allow_empty,
     )
 
     # Persist result

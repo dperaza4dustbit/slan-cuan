@@ -94,40 +94,43 @@ def test_happy_path_single_artifact(
 def test_missing_file_skipped(
     mock_up: Mock, mock_mod: Mock, tmp_path: Path
 ) -> None:
-    """Missing file is WARN+skip, not a crash; dry behavior for orphan loop."""
+    """Missing file after discovery is WARN+skip, modify not called."""
     files_dir = tmp_path / "files"
     files_dir.mkdir()
-    # Create artifact then delete to simulate missing after discovery
     whl = files_dir / "pkg-1.0-py3-none-any.whl"
     whl.write_text("x")
     build = PythonBuildOutput.from_files_dir(files_dir)
-    # Now delete
-    whl.unlink()
     assert len(build.artifacts) == 1
-    runner = CliRunner()
+    # Delete underlying file after discovery to hit the missing-file branch
+    whl.unlink()
+    from slan_cuan.pulp.models import PulpConfig
+    from slan_cuan.python.publish import _upload_to_pulp_via_cli
+
+    config = PulpConfig(
+        base_url="https://pulp.example.com",
+        verify_ssl=True,
+        domain="lightwell",
+        auth_type="tbr",
+        username="u",
+        password="p",
+    )
+    ctx = _ctx()
     mock_up.return_value = "/pulp/api/v3/content/python/packages/1/"
     mock_mod.return_value = {}
-    # Invoke with the now-empty files_dir (discovery will be 0)
-    # To hit the missing-file path we need to craft build with missing file
-    # Hit missing-file via publish with no artifacts
-    result = runner.invoke(
-        publish,
-        [
-            "--pulp-url",
-            "https://pulp.example.com",
-            "--pulp-python-repository",
-            "my-py-repo",
-            "--files-dir",
-            str(files_dir),
-        ],
-        obj=_ctx(),
+    result, uploaded, skipped = _upload_to_pulp_via_cli(
+        ctx,
+        config,
+        build,
+        "https://pulp.example.com",
+        "my-py-repo",
+        {"source_image": "unknown"},
+        1,
     )
-    assert result.exit_code == 0, result.output
-    # No artifacts discovered after deletion
-    assert (
-        "Artifacts uploaded: 0" in result.output
-        or "Publish result" in result.output
-    )
+    assert uploaded == 0
+    assert skipped == 1
+    mock_up.assert_not_called()
+    mock_mod.assert_not_called()
+    assert "skipping missing" in result.to_json().lower() or skipped == 1
 
 
 def test_chains_provenance_skipped(tmp_path: Path) -> None:
