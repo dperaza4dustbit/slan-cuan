@@ -125,6 +125,159 @@ def test_selector_rejects_untrusted_namespace() -> None:
         select([candidate])
 
 
+def _lko_candidate(*, subject_name: str, digest_hex: str = DIGEST_HEX) -> dict:
+    """LKO-shaped candidate with only the subject-image namespace signal."""
+    return {
+        "predicate": {
+            "builder": {"id": "https://tekton.dev/chains/v2"},
+            "buildType": "tekton.dev/v1/PipelineRun",
+            "invocation": {
+                "environment": {
+                    "labels": {
+                        "pipelines.openshift.io/runtime": "build-npm-compliance"
+                    },
+                    "annotations": {},
+                }
+            },
+        },
+        "subject": [
+            {
+                "name": subject_name,
+                "digest": {"sha256": digest_hex},
+            }
+        ],
+    }
+
+
+def test_selector_rejects_lko_subject_image_namespace_by_default() -> None:
+    """Opt-in subject-image signal: default rejects LKO-only provenance."""
+    candidate = _lko_candidate(
+        subject_name=(
+            "quay.io/redhat-user-workloads/calunga-tenant/app/component"
+        )
+    )
+    select = build_npm_provenance_selector(IMAGE_DIGEST, TRUSTED_NAMESPACES)
+
+    with pytest.raises(click.ClickException):
+        select([candidate])
+
+
+def test_selector_accepts_lko_subject_image_namespace_when_allowed() -> None:
+    """Accepts LKO builds when allow_subject_image_namespace is enabled.
+
+    Orchestrator-triggered PipelineRuns typically lack PAC log-url and
+    Tekton Results annotations; Konflux still records
+    ``quay.io/redhat-user-workloads/<ns>/...`` on subject[].name.
+    """
+    candidate = _lko_candidate(
+        subject_name=(
+            "quay.io/redhat-user-workloads/calunga-tenant/app/component"
+        )
+    )
+    select = build_npm_provenance_selector(
+        IMAGE_DIGEST,
+        TRUSTED_NAMESPACES,
+        allow_subject_image_namespace=True,
+    )
+
+    result = select([candidate])
+
+    assert result is candidate
+
+
+def test_selector_rejects_subject_image_wrong_namespace() -> None:
+    """Subject image path in another tenant does not satisfy trust."""
+    candidate = _lko_candidate(
+        subject_name=("quay.io/redhat-user-workloads/other-tenant/app/component")
+    )
+    select = build_npm_provenance_selector(
+        IMAGE_DIGEST,
+        TRUSTED_NAMESPACES,
+        allow_subject_image_namespace=True,
+    )
+
+    with pytest.raises(click.ClickException):
+        select([candidate])
+
+
+def test_selector_rejects_subject_image_namespace_as_later_segment() -> None:
+    """Trusted ns as a later path segment under another tenant is rejected."""
+    candidate = _lko_candidate(
+        subject_name=(
+            "quay.io/redhat-user-workloads/other-tenant/"
+            "calunga-tenant/app/component"
+        )
+    )
+    select = build_npm_provenance_selector(
+        IMAGE_DIGEST,
+        TRUSTED_NAMESPACES,
+        allow_subject_image_namespace=True,
+    )
+
+    with pytest.raises(click.ClickException):
+        select([candidate])
+
+
+def test_selector_rejects_subject_image_different_registry() -> None:
+    """Trusted ns under a non-prefix registry/org is rejected."""
+    candidate = _lko_candidate(
+        subject_name="quay.io/evil-registry/calunga-tenant/app/component"
+    )
+    select = build_npm_provenance_selector(
+        IMAGE_DIGEST,
+        TRUSTED_NAMESPACES,
+        allow_subject_image_namespace=True,
+    )
+
+    with pytest.raises(click.ClickException):
+        select([candidate])
+
+
+def test_selector_rejects_split_subject_name_and_digest() -> None:
+    """Name trust and digest match must come from the same subject.
+
+    One subject supplies a trusted path with the wrong digest; another
+    supplies the matching digest under an untrusted path. Neither alone
+    (nor both together) should pass the subject-image namespace signal.
+    """
+    candidate = {
+        "predicate": {
+            "builder": {"id": "https://tekton.dev/chains/v2"},
+            "buildType": "tekton.dev/v1/PipelineRun",
+            "invocation": {
+                "environment": {
+                    "labels": {
+                        "pipelines.openshift.io/runtime": "build-npm-compliance"
+                    },
+                    "annotations": {},
+                }
+            },
+        },
+        "subject": [
+            {
+                "name": (
+                    "quay.io/redhat-user-workloads/calunga-tenant/app/component"
+                ),
+                "digest": {"sha256": "cd" * 32},
+            },
+            {
+                "name": (
+                    "quay.io/redhat-user-workloads/other-tenant/app/component"
+                ),
+                "digest": {"sha256": DIGEST_HEX},
+            },
+        ],
+    }
+    select = build_npm_provenance_selector(
+        IMAGE_DIGEST,
+        TRUSTED_NAMESPACES,
+        allow_subject_image_namespace=True,
+    )
+
+    with pytest.raises(click.ClickException):
+        select([candidate])
+
+
 def test_selector_rejects_subject_digest_mismatch() -> None:
     """Rejects a candidate whose subject digest does not match the image."""
     candidate = _v02_candidate(digest_hex="cd" * 32)

@@ -12,7 +12,7 @@ spec:
     missing, unverifiable, or not trusted). Provenance must match the image
     digest and come from Konflux Chains with pipelineRef.name promote-npm or
     build-npm and an invocationId in a trusted tenant namespace (default
-    calunga-tenant). Business logic runs as a single plumbing-utils command
+    calunga-tenant). Business logic runs as a single slan-cuan image command
     (npm-release-extract); requires at least one .tgz after extract
   params:
     - name: SNAPSHOT_PATH
@@ -51,6 +51,21 @@ spec:
         Chains provenance. Matched against runDetails.metadata.invocationId
         as "<namespace>/..."
       default: "calunga-tenant"
+    - name: trustedSubjectImagePrefix
+      type: string
+      description: >
+        Registry/org prefix for the LKO subject-image namespace signal.
+        subject[].name must startswith
+        "<prefix>/<namespace>/" on a digest-matching subject.
+        Used only when allowSubjectImageNamespace is true.
+      default: "quay.io/redhat-user-workloads"
+    - name: allowSubjectImageNamespace
+      type: string
+      description: >
+        Opt in to trusting subject[].name under trustedSubjectImagePrefix
+        (LKO / non-PAC builds). Default false because subject name is
+        pipeline-controlled; prefer invocationId, PAC, or Results.
+      default: "false"
     - name: caTrustConfigMapName
       description: The name of the ConfigMap to read CA bundle data from.
       type: string
@@ -88,7 +103,7 @@ spec:
       runAsUser: 1001
     env:
       # Writable HOME so Tekton creds-init can copy SA dockerconfig secrets to
-      # $HOME/.docker/config.json (select-oci-auth in plumbing-utils).
+      # $HOME/.docker/config.json (select-oci-auth in the slan-cuan image).
       - name: HOME
         value: /var/workdir
       - name: SNAPSHOT_PATH
@@ -105,6 +120,10 @@ spec:
         value: $(params.dataDir)/$(params.dataPath)
       - name: TRUSTED_PROVENANCE_NAMESPACES
         value: $(params.trustedProvenanceNamespaces)
+      - name: TRUSTED_SUBJECT_IMAGE_PREFIX
+        value: $(params.trustedSubjectImagePrefix)
+      - name: ALLOW_SUBJECT_IMAGE_NAMESPACE
+        value: $(params.allowSubjectImageNamespace)
       - name: "ORAS_OPTIONS"
         value: "$(params.orasOptions)"
       - name: "DEBUG"

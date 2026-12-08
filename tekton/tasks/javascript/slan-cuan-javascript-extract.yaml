@@ -74,6 +74,21 @@ spec:
         runDetails.metadata.invocationId as "<namespace>/...".
       type: string
       default: "calunga-tenant"
+    - name: trustedSubjectImagePrefix
+      description: >
+        Registry/org prefix for the LKO subject-image namespace signal.
+        subject[].name must startswith
+        "<prefix>/<namespace>/" on a digest-matching subject.
+        Used only when allowSubjectImageNamespace is true.
+      type: string
+      default: "quay.io/redhat-user-workloads"
+    - name: allowSubjectImageNamespace
+      description: >
+        Opt in to trusting subject[].name under trustedSubjectImagePrefix
+        (LKO / non-PAC builds). Default false because subject name is
+        pipeline-controlled; prefer invocationId, PAC, or Results.
+      type: string
+      default: "false"
     - name: REGISTRY_AUTH_SECRET
       description: K8s Secret name for registry auth (.dockerconfigjson format).
       type: string
@@ -159,6 +174,10 @@ spec:
           value: $(params.dataDir)/$(params.filesDir)
         - name: SLAN_CUAN_JAVASCRIPT_EXTRACT_TRUSTED_PROVENANCE_NAMESPACES
           value: $(params.trustedProvenanceNamespaces)
+        - name: SLAN_CUAN_JAVASCRIPT_EXTRACT_TRUSTED_SUBJECT_IMAGE_PREFIX
+          value: $(params.trustedSubjectImagePrefix)
+        - name: SLAN_CUAN_JAVASCRIPT_EXTRACT_ALLOW_SUBJECT_IMAGE_NAMESPACE
+          value: $(params.allowSubjectImageNamespace)
         - name: SLAN_CUAN_JAVASCRIPT_EXTRACT_REGISTRY_AUTH_FILE
           value: /auth/.dockerconfigjson
         - name: SLAN_CUAN_JAVASCRIPT_EXTRACT_PROVENANCE_KEY
