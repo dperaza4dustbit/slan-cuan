@@ -436,7 +436,9 @@ class TestSignPackage:
 @pytest.fixture
 def pulp_client() -> Mock:
     """Return a stub PulpNpmClient for asserting set_labels calls."""
-    return Mock(spec=PulpNpmClient)
+    client = Mock(spec=PulpNpmClient)
+    client.get_labels.return_value = {}
+    return client
 
 
 class TestPublishAttestation:
@@ -537,6 +539,7 @@ class TestPublishAttestation:
             )
 
         assert result == digest
+        pulp_client.get_labels.assert_called_once_with(content_href)
         pulp_client.set_labels.assert_called_once_with(
             content_href,
             {

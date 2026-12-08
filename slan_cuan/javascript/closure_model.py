@@ -37,6 +37,7 @@ import time
 
 import click
 
+from slan_cuan.javascript.pulp_labels import get_label
 from slan_cuan.javascript.semver import max_satisfying
 
 #: Internal compliance-document schema version this module reads/writes.
@@ -615,7 +616,7 @@ def hydrate_seed_doc(row: dict) -> dict:
             "name": name,
             "version": version,
             "pulp_href": row.get("pulp_href") or "",
-            "compliance_level": labels.get(COMPLIANCE_LABEL) or "L3",
+            "compliance_level": get_label(labels, COMPLIANCE_LABEL) or "L3",
             "direct_dependencies": [],
             "missing_gaps": [],
             "pending_l3_gaps": [],
