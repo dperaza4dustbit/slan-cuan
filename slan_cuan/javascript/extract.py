@@ -14,6 +14,7 @@ from pathlib import Path
 import click
 
 from slan_cuan.javascript.provenance import (
+    DEFAULT_SUBJECT_IMAGE_PREFIX,
     NPM_PREDICATE_TYPES,
     build_npm_provenance_selector,
     parse_trusted_namespaces,
@@ -47,6 +48,28 @@ from slan_cuan.snapshot import snapshot_component_images
     ),
 )
 @click.option(
+    "--trusted-subject-image-prefix",
+    type=str,
+    default=DEFAULT_SUBJECT_IMAGE_PREFIX,
+    help=(
+        "Registry/org prefix for the LKO subject-image namespace signal "
+        "(subject[].name must startswith "
+        "<prefix>/<namespace>/ on a digest-matching subject). "
+        "Used only when --allow-subject-image-namespace is set."
+    ),
+)
+@click.option(
+    "--allow-subject-image-namespace",
+    type=click.BOOL,
+    default=False,
+    show_default=True,
+    help=(
+        "Opt in to trusting subject[].name under "
+        "--trusted-subject-image-prefix/<namespace>/ (LKO / non-PAC). "
+        "Default false: subject name is pipeline-controlled."
+    ),
+)
+@click.option(
     "--registry-auth-file",
     type=click.Path(exists=True, path_type=Path),
     default=None,
@@ -64,6 +87,8 @@ def extract(
     snapshot_path: Path,
     files_dir: Path,
     trusted_provenance_namespaces: str,
+    trusted_subject_image_prefix: str,
+    allow_subject_image_namespace: bool,
     registry_auth_file: Path | None,
     provenance_key: str,
 ) -> None:
@@ -114,6 +139,9 @@ def extract(
             verbose=ctx.verbose,
             predicate_types=NPM_PREDICATE_TYPES,
             select=build_npm_provenance_selector(
-                img_ref.digest, trusted_namespaces
+                img_ref.digest,
+                trusted_namespaces,
+                subject_image_prefix=trusted_subject_image_prefix,
+                allow_subject_image_namespace=allow_subject_image_namespace,
             ),
         )

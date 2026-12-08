@@ -2,9 +2,12 @@
 # Verify and store Tekton Chains SLSA provenance for snapshot images.
 #
 # Env:
-#   FILES_DIR                      Extracted files root (required)
-#   IMAGES_TXT                     File listing digest-pinned images (required)
-#   TRUSTED_PROVENANCE_NAMESPACES  Comma-separated namespaces (default: calunga-tenant)
+#   FILES_DIR                        Extracted files root (required)
+#   IMAGES_TXT                       File listing digest-pinned images (required)
+#   TRUSTED_PROVENANCE_NAMESPACES    Comma-separated namespaces (default: calunga-tenant)
+#   TRUSTED_SUBJECT_IMAGE_PREFIX     Registry/org prefix for LKO subject path
+#                                    (default: quay.io/redhat-user-workloads)
+#   ALLOW_SUBJECT_IMAGE_NAMESPACE    Opt-in subject[].name trust (default: false)
 #
 # Accepts both:
 #   - SLSA v0.2 PipelineRun attestations (current Konflux Chains default:
@@ -15,13 +18,17 @@
 #   - SLSA v1 runDetails.metadata.invocationId "<ns>/..."
 #   - PAC log-url containing "/ns/<ns>/"
 #   - Tekton Results annotations results.tekton.dev/{result,record}
-#     starting with "<ns>/" (orchestrator / non-PAC builds)
+#     starting with "<ns>/"
+#   - (opt-in) subject[].name startswith "<prefix>/<ns>/" on a subject whose
+#     digest.sha256 matches the released image (LKO / non-PAC Konflux)
 #
 set -euo pipefail
 
 FILES_DIR="${FILES_DIR:?FILES_DIR required}"
 IMAGES_TXT="${IMAGES_TXT:?IMAGES_TXT required}"
 TRUSTED_PROVENANCE_NAMESPACES="${TRUSTED_PROVENANCE_NAMESPACES:-calunga-tenant}"
+TRUSTED_SUBJECT_IMAGE_PREFIX="${TRUSTED_SUBJECT_IMAGE_PREFIX:-quay.io/redhat-user-workloads}"
+ALLOW_SUBJECT_IMAGE_NAMESPACE="${ALLOW_SUBJECT_IMAGE_NAMESPACE:-false}"
 
 PROVENANCE_DIR="${FILES_DIR}/chains-provenance"
 DOCKER_CONFIG="$(mktemp -d)"
@@ -42,6 +49,11 @@ if [[ "$(jq 'length' <<<"${TRUSTED_NS_JSON}")" -eq 0 ]]; then
   echo "ERROR: trustedProvenanceNamespaces must list at least one namespace" >&2
   exit 1
 fi
+
+case "${ALLOW_SUBJECT_IMAGE_NAMESPACE,,}" in
+  1|true|yes|on) ALLOW_SUBJECT_NS_JSON=true ;;
+  *) ALLOW_SUBJECT_NS_JSON=false ;;
+esac
 
 while read -r IMAGE; do
   [[ -n "${IMAGE}" ]] || continue
@@ -85,6 +97,8 @@ while read -r IMAGE; do
   DIGEST_HEX="${DIGEST#sha256:}"
   if ! jq -s -e \
     --arg want "${DIGEST_HEX}" \
+    --arg prefix "${TRUSTED_SUBJECT_IMAGE_PREFIX}" \
+    --argjson allowSubjectNs "${ALLOW_SUBJECT_NS_JSON}" \
     --argjson trustedNs "${TRUSTED_NS_JSON}" '
     def chains_builder:
       (.predicate.runDetails.builder.id // .predicate.builder.id // "") as $id
@@ -121,6 +135,17 @@ while read -r IMAGE; do
       or (
         (.predicate.invocation.environment.annotations["results.tekton.dev/record"] // "") as $record
         | any($trustedNs[]; . as $n | ($record | startswith($n + "/")))
+      )
+      or (
+        $allowSubjectNs
+        and any(.subject[]?;
+          ((.digest.sha256 // "") == $want)
+          and (
+            (.name // "") as $img
+            | any($trustedNs[]; . as $n
+                | ($img | startswith($prefix + "/" + $n + "/")))
+          )
+        )
       );
     def subject_ok:
       any(.subject[]?; (.digest.sha256 // "") == $want);
@@ -133,7 +158,11 @@ while read -r IMAGE; do
     echo "  accepted builders: https://tekton.dev/chains/v2, https://konflux-ci.dev/chains/v2" >&2
     echo "  accepted buildType: tekton.dev/v1/PipelineRun (SLSA v0.2) or https://tekton.dev/chains/v2/slsa (v1)" >&2
     echo "  expected npm pipeline: pipelineRef.name or pipelines.openshift.io/runtime in {build-npm-compliance,build-npm} (legacy promote-npm also accepted)" >&2
-    echo "  expected namespace in invocationId, PAC log-url, or Tekton Results annotations: ${TRUSTED_NS_JSON}" >&2
+    if [[ "${ALLOW_SUBJECT_NS_JSON}" == "true" ]]; then
+      echo "  expected namespace in invocationId, PAC log-url, Tekton Results annotations, or subject image path startswith ${TRUSTED_SUBJECT_IMAGE_PREFIX}/<namespace>/ on a digest-matching subject: ${TRUSTED_NS_JSON}" >&2
+    else
+      echo "  expected namespace in invocationId, PAC log-url, or Tekton Results annotations: ${TRUSTED_NS_JSON}" >&2
+    fi
     cat "${COSIGN_STDERR}" >&2
     cat "${COSIGN_STDOUT}" >&2
     exit 1

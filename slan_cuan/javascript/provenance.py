@@ -41,6 +41,11 @@ _NPM_PIPELINES = frozenset(
     }
 )
 
+# Konflux user-workloads registry org. Subject image path trust requires
+# startswith(f"{prefix}/{namespace}/") on a subject that also matches the
+# digest — not a loose "/<ns>/" substring anywhere in the name.
+DEFAULT_SUBJECT_IMAGE_PREFIX = "quay.io/redhat-user-workloads"
+
 
 def _dig(obj: object, *path: str) -> object:
     """Walk nested dicts along *path*; ``None`` as soon as a step misses.
@@ -113,8 +118,56 @@ def _npm_pipeline(predicate: dict) -> bool:
     return pipeline_name in _NPM_PIPELINES or runtime_label in _NPM_PIPELINES
 
 
-def _trusted_ns(predicate: dict, trusted_namespaces: tuple[str, ...]) -> bool:
-    """Namespace signal from invocationId, PAC log-url, or Results annos."""
+def _subject_image_ns(
+    candidate: dict,
+    trusted_namespaces: tuple[str, ...],
+    digest_hex: str,
+    subject_image_prefix: str,
+) -> bool:
+    """Return whether a digest-matching subject is under ``prefix/ns/``.
+
+    LKO-triggered PipelineRuns often lack PAC log-url and Tekton Results
+    annotations. Konflux still embeds the tenant namespace in the
+    user-workloads image path
+    (``quay.io/redhat-user-workloads/<ns>/...``), which is recorded on
+    ``subject[].name``.
+
+    This is the weakest trust signal (pipeline-controlled), so it is
+    anchored to *subject_image_prefix* and only accepted on a subject
+    whose ``digest.sha256`` equals *digest_hex*.
+    """
+    subjects = candidate.get("subject")
+    if not isinstance(subjects, list):
+        return False
+    for subject in subjects:
+        if not isinstance(subject, dict):
+            continue
+        if _dig(subject, "digest", "sha256") != digest_hex:
+            continue
+        name = _first_str(subject.get("name"))
+        if any(
+            name.startswith(f"{subject_image_prefix}/{ns}/")
+            for ns in trusted_namespaces
+        ):
+            return True
+    return False
+
+
+def _trusted_ns(
+    predicate: dict,
+    trusted_namespaces: tuple[str, ...],
+    candidate: dict,
+    digest_hex: str,
+    subject_image_prefix: str,
+    *,
+    allow_subject_image_namespace: bool,
+) -> bool:
+    """Namespace signal from invocationId, PAC, Results, or subject path.
+
+    The subject-image path check is opt-in: ``subject[].name`` is
+    pipeline-controlled, so it must not widen trust unless a caller that
+    knowingly releases LKO / non-PAC builds enables it.
+    """
     invocation_id = _first_str(
         _dig(predicate, "runDetails", "metadata", "invocationId")
     )
@@ -145,12 +198,18 @@ def _trusted_ns(predicate: dict, trusted_namespaces: tuple[str, ...]) -> bool:
             "results.tekton.dev/record",
         )
     )
-    return any(
+    if any(
         invocation_id.startswith(f"{ns}/")
         or f"/ns/{ns}/" in log_url
         or result_annotation.startswith(f"{ns}/")
         or record_annotation.startswith(f"{ns}/")
         for ns in trusted_namespaces
+    ):
+        return True
+    if not allow_subject_image_namespace:
+        return False
+    return _subject_image_ns(
+        candidate, trusted_namespaces, digest_hex, subject_image_prefix
     )
 
 
@@ -168,7 +227,11 @@ def _subject_ok(candidate: dict, digest_hex: str) -> bool:
 
 
 def build_npm_provenance_selector(
-    image_digest: str, trusted_namespaces: tuple[str, ...]
+    image_digest: str,
+    trusted_namespaces: tuple[str, ...],
+    subject_image_prefix: str = DEFAULT_SUBJECT_IMAGE_PREFIX,
+    *,
+    allow_subject_image_namespace: bool = False,
 ) -> Callable[[list[dict]], dict]:
     """Build the ``select`` callable for ``fetch_chains_provenance``.
 
@@ -176,6 +239,10 @@ def build_npm_provenance_selector(
     predicates (Chains builder, SLSA buildType, npm pipeline identity,
     trusted namespace, subject digest match against *image_digest*).
     Raises ``click.ClickException`` if none qualify.
+
+    When *allow_subject_image_namespace* is false (default), only
+    platform-set namespace signals are accepted. Set true only for
+    pipelines that knowingly release LKO / non-PAC builds.
     """
     digest_hex = image_digest.removeprefix("sha256:")
 
@@ -190,10 +257,25 @@ def build_npm_provenance_selector(
                 _chains_builder(predicate)
                 and _slsa_type_ok(predicate)
                 and _npm_pipeline(predicate)
-                and _trusted_ns(predicate, trusted_namespaces)
+                and _trusted_ns(
+                    predicate,
+                    trusted_namespaces,
+                    candidate,
+                    digest_hex,
+                    subject_image_prefix,
+                    allow_subject_image_namespace=allow_subject_image_namespace,
+                )
                 and _subject_ok(candidate, digest_hex)
             ):
                 return candidate
+        ns_hint = "invocationId, PAC log-url, or Tekton Results annotations"
+        if allow_subject_image_namespace:
+            ns_hint = (
+                "invocationId, PAC log-url, Tekton Results annotations, "
+                "or subject image path startswith "
+                f"{subject_image_prefix}/<namespace>/ on a "
+                "digest-matching subject"
+            )
         raise click.ClickException(
             "No trusted Chains SLSA provenance for "
             f"sha256:{digest_hex}\n"
@@ -204,8 +286,7 @@ def build_npm_provenance_selector(
             "  expected npm pipeline: pipelineRef.name or "
             "pipelines.openshift.io/runtime in {build-npm-compliance, "
             "build-npm} (legacy promote-npm also accepted)\n"
-            "  expected namespace in invocationId, PAC log-url, or "
-            "Tekton Results annotations: "
+            f"  expected namespace in {ns_hint}: "
             f"{', '.join(trusted_namespaces)}"
         )
 
