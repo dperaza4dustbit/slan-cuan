@@ -83,8 +83,9 @@ class PythonBuildOutput:
             try:
                 sha256 = compute_checksum(p, "sha256")
             except OSError as e:
-                click.echo(f"Warning: cannot checksum {rel}: {e}")
-                continue
+                raise click.ClickException(
+                    f"Failed to checksum {rel}: {e}"
+                ) from e
             artifacts.append(
                 PythonArtifact(
                     relative_path=str(rel),
@@ -194,13 +195,12 @@ def _upload_to_pulp_via_cli(
             uploadable.append(artifact)
 
     if not uploadable:
-        if not allow_empty and skipped == 0:
-            # No distributions at all — likely an extract-filter regression.
+        if not allow_empty:
             raise click.ClickException(
                 f"No Python distributions found in {build.files_dir}; "
                 f"refusing to publish empty set (use --allow-empty to allow)"
             )
-        # Only missing-file skips or --allow-empty → produce zero-upload result
+        # Missing-file skips or --allow-empty → produce zero-upload result
         publish_result = PublishResult(
             pulp_url=pulp_url,
             distribution=pulp_python_repository,
