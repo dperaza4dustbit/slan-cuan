@@ -64,6 +64,17 @@ class TestExtractFilterCommand:
             "sha256:cafe",
         )
 
+    @pytest.mark.parametrize(
+        "version",
+        [
+            "v1",
+            "v0.2",
+            "changed-message",
+            "no-stderr",
+            "verification-error",
+            "all-fail",
+        ],
+    )
     @patch(_LOAD)
     @patch(_RUN)
     @patch(_PULL)
@@ -74,8 +85,9 @@ class TestExtractFilterCommand:
         mock_load: MagicMock,
         runner: CliRunner,
         tmp_path: Path,
+        version: str,
     ) -> None:
-        """Extract, fetch provenance, and filter in one command."""
+        """Verify and preserve the statement used by downstream wheel signing."""
         self._wire(
             mock_pull,
             mock_run,
@@ -85,6 +97,53 @@ class TestExtractFilterCommand:
                 "other-9.9.9.tar.gz": b"other",
             },
         )
+        v1 = "https://slsa.dev/provenance/v1"
+        legacy = "https://slsa.dev/provenance/v0.2"
+        statement = {
+            "predicateType": v1 if version == "v1" else legacy,
+            "predicate": (
+                {"buildDefinition": {"externalParameters": {"runSpec": {}}}}
+                if version == "v1"
+                else {"invocation": {"parameters": {"PACKAGE": "Flask"}}}
+            ),
+        }
+
+        def verify(cmd, **kwargs):
+            if f"--type={v1}" in cmd:
+                if version in ("verification-error", "all-fail"):
+                    return MagicMock(
+                        returncode=1, stdout="", stderr="bad signing key"
+                    )
+                if version in ("changed-message", "no-stderr"):
+                    return MagicMock(
+                        returncode=1,
+                        stdout="",
+                        stderr="different mismatch wording"
+                        if version == "changed-message"
+                        else "",
+                    )
+                if version == "v0.2":
+                    return MagicMock(
+                        returncode=1,
+                        stdout="",
+                        stderr=(
+                            "none of the attestations matched the predicate "
+                            f"type: {v1}, found: {legacy}"
+                        ),
+                    )
+            elif version in ("v1", "all-fail"):
+                return MagicMock(
+                    returncode=1, stdout="", stderr="legacy verification failed"
+                )
+            elif f"--type={legacy}" not in cmd:
+                return MagicMock(
+                    returncode=1, stdout="", stderr="unexpected type"
+                )
+            return MagicMock(
+                returncode=0, stdout=_envelope_stdout(statement), stderr=""
+            )
+
+        mock_run.side_effect = verify
         snapshot = _make_snapshot(tmp_path, [IMAGE])
         files_dir = tmp_path / "files"
         results_dir = tmp_path / "results"
@@ -103,7 +162,24 @@ class TestExtractFilterCommand:
                 str(files_dir),
             ],
         )
+        types = [
+            arg
+            for call in mock_run.call_args_list
+            for arg in call.args[0]
+            if arg.startswith("--type=")
+        ]
+        if version == "all-fail":
+            assert res.exit_code == 1
+            assert "bad signing key" in res.output
+            assert "legacy verification failed" in res.output
+            assert types == [f"--type={v1}", f"--type={legacy}"]
+            assert not (
+                files_dir / "chains-provenance" / "sha256:1111.json"
+            ).exists()
+            return
+
         assert res.exit_code == 0, res.output
+        assert types == [f"--type={v1}", f"--type={legacy}"]
         assert "Filtered payload: 2 kept, 1 removed." in res.output
 
         # In-scope wheel kept, out-of-scope sdist moved, provenance saved
@@ -112,7 +188,7 @@ class TestExtractFilterCommand:
         filtered_dir = tmp_path / "files-filtered"
         assert (filtered_dir / "other-9.9.9.tar.gz").exists()
         provenance = files_dir / "chains-provenance" / "sha256:1111.json"
-        assert json.loads(provenance.read_text()) == {"predicate": {}}
+        assert json.loads(provenance.read_text()) == statement
 
         # Results and report
         assert (results_dir / "CONSUMED_BUILD_INDEX_DIGEST").read_text() == (
@@ -124,6 +200,66 @@ class TestExtractFilterCommand:
         assert report["kept_count"] == 2
 
         mock_load.assert_called_once_with(IMAGE, None, verbose=False)
+
+    @pytest.mark.parametrize("case", ["duplicate", "same-type", "both-types"])
+    @patch(_LOAD)
+    @patch(_RUN)
+    @patch(_PULL)
+    def test_requires_one_distinct_verified_statement(
+        self, mock_pull, mock_run, mock_load, runner, tmp_path, case
+    ) -> None:
+        """Reject conflicting verified provenance; tolerate identical copies."""
+        self._wire(mock_pull, mock_run, mock_load, {})
+        statement = {
+            "predicateType": "https://slsa.dev/provenance/v1",
+            "predicate": {"buildDefinition": {}},
+        }
+        other = {
+            "predicateType": (
+                "https://slsa.dev/provenance/v0.2"
+                if case == "both-types"
+                else "https://slsa.dev/provenance/v1"
+            ),
+            "predicate": {"different": True},
+        }
+        first = _envelope_stdout(statement)
+        if case == "duplicate":
+            # Key ordering does not make a distinct statement.
+            first += _envelope_stdout(dict(reversed(list(statement.items()))))
+        elif case == "same-type":
+            first += _envelope_stdout(other)
+        mock_run.side_effect = [
+            MagicMock(returncode=0, stdout=first, stderr=""),
+            MagicMock(
+                returncode=0 if case == "both-types" else 1,
+                stdout=_envelope_stdout(other) if case == "both-types" else "",
+                stderr="",
+            ),
+        ]
+        snapshot = _make_snapshot(tmp_path, [IMAGE])
+        files_dir = tmp_path / "files"
+        res = runner.invoke(
+            main,
+            [
+                "python",
+                "extract-filter",
+                "--snapshot-path",
+                str(snapshot),
+                "--files-dir",
+                str(files_dir),
+            ],
+        )
+        provenance = files_dir / "chains-provenance" / "sha256:1111.json"
+        if case == "duplicate":
+            assert res.exit_code == 0, res.output
+            assert json.loads(provenance.read_text()) == statement
+        else:
+            assert res.exit_code == 1, res.output
+            assert (
+                "Multiple distinct verified provenance statements" in res.output
+            )
+            assert not provenance.exists()
+            mock_load.assert_not_called()
 
     @patch(_LOAD)
     @patch(_RUN)

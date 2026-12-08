@@ -33,6 +33,22 @@ from slan_cuan.tasks.build_index import (
 )
 from slan_cuan.utils import write_tekton_result
 
+_PYTHON_PREDICATE_TYPES = (
+    "https://slsa.dev/provenance/v1",
+    "https://slsa.dev/provenance/v0.2",
+)
+
+
+def _select_unique_provenance(candidates: list[dict]) -> dict:
+    """Require one distinct verified statement, allowing identical copies."""
+    first = candidates[0]
+    if any(candidate != first for candidate in candidates[1:]):
+        raise click.ClickException(
+            "Multiple distinct verified provenance statements found; "
+            "expected one unambiguous statement"
+        )
+    return first
+
 
 @click.command("extract-filter")
 @click.option(
@@ -120,6 +136,8 @@ def extract_filter(
             provenance_key,
             registry_auth_file,
             verbose=ctx.verbose,
+            predicate_types=_PYTHON_PREDICATE_TYPES,
+            select=_select_unique_provenance,
         )
 
     # 3. Filter against the build-index.
