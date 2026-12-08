@@ -1,34 +1,25 @@
-"""javascript closure graph orchestration CLI: ``slan-cuan javascript closure``.
+"""Commands that keep npm compliance records up to date.
 
-Composes the compliance-document/closure-index data model
-(``closure_model``, Task 13), the Pulp label CAS protocol
-(``closure_pulp``, Task 14), and the OCI artifact I/O + compliance CAS
-protocol (``closure_oci``, Task 15) into the five subcommands the original
-``scripts/npm/update-npm-closure`` script exposed as ``argparse``
-subcommands: ``update``, ``seed``, ``rebalance``, ``show``, ``show-index``.
+Each npm package we publish has a compliance level. A package can only reach
+the top level (L3) once all the packages it depends on are available and
+compliant themselves. Until then, those dependencies are listed as "gaps".
 
-Direct port of ``scripts/npm/update-npm-closure`` lines 868-1203
-(``tl_level_for_key``, ``promote_parent``, ``drain_blocker_parents``,
-``merge_update``, ``cmd_seed``, ``cmd_rebalance``,
-``find_resolved_version_for_dep``, ``cmd_show``, ``cmd_show_index``, and
-``main``'s argparse wiring), with two deliberate deviations:
+Two kinds of record are stored in an OCI registry:
 
-* This is the one place in the npm closure port that reads
-  ``--npm-registry-url`` and strips a trailing ``/`` from it before
-  passing it down as ``registry_url`` -- the original script's
-  ``doc_to_compliance_json`` did ``os.environ.get("TL_NPM_REGISTRY_URL",
-  <default>).rstrip("/")`` internally; ``closure_model``/``closure_oci``
-  (Tasks 13/15) deliberately do not re-apply that stripping themselves
-  (see their own docstrings), so it happens here instead.
-* The original's raw ``pulp_query_base()``/``pulp_get`` fallback inside
-  ``find_resolved_version_for_dep`` (checking for an exact-version content
-  row a second time via a hand-rolled HTTP query) applied the identical
-  ``name``/``version`` equality filter as the preceding
-  ``find_content_in_repo`` call one line above it, so it could never
-  resolve differently except on the already-handled "multiple matches"
-  path. It is not ported: doing so would reintroduce a raw Pulp HTTP call
-  this whole refactor exists to retire, for a branch that is effectively
-  dead code.
+* a compliance document for each package version, with its level and gaps;
+* one shared index that remembers which packages are waiting on which others.
+
+When a package's level changes, the index tells us who is waiting on it, so
+their documents can be refreshed. If one of them reaches L3 as a result, the
+packages waiting on it are refreshed too, and so on.
+
+Commands:
+
+* update:     record a new release and refresh everything waiting on it.
+* seed:       create documents for packages that don't have one yet.
+* rebalance:  recheck every package's gaps and rebuild the index.
+* show:       print one compliance document.
+* show-index: print the shared index.
 """
 
 from __future__ import annotations

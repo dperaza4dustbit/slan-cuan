@@ -1,35 +1,32 @@
-"""OCI artifact I/O for npm "Trusted Libraries" compliance closure.
+"""Reading and writing the OCI records behind the npm compliance system.
 
-Reads and writes the two OCI artifacts the closure system uses as its
-durable store: a per-package compliance document (schema in
-``closure_model.py``) and a single global closure index. Builds on
-``slan_cuan.oci.pull``/``push`` (Task 4) for the actual registry I/O,
-``slan_cuan.javascript.closure_model`` (Task 13) for the pure data shapes, and
-``slan_cuan.javascript.closure_pulp`` (Task 14) for the Pulp-label side of
-publishing a compliance document.
+Two kinds of record are kept in an OCI registry:
 
-Direct port of ``scripts/npm/update-npm-closure``'s OCI-facing functions
-(lines 683-865), with two deliberate signature changes carried over from
-this plan's pre-flight review:
+* a compliance document for each package version;
+* one shared index of which packages are waiting on which others.
 
-* Every function that needs the compliance-image prefix takes it as an
-  explicit parameter instead of reading ``COMPLIANCE_IMAGE_PREFIX`` (or
-  ``CLOSURE_INDEX_IMAGE``) from the environment directly. ``closure.py``
-  (Task 16, the CLI layer) is the single place those env vars get read.
-  In particular, ``registry_url`` is accepted exactly as the caller
-  passes it and forwarded as-is to
-  ``closure_model.doc_to_compliance_json`` -- this module does **not**
-  re-apply the original script's ``.rstrip("/")`` on it. That stripping
-  is the CLI layer's job (see Task 16 / ``closure_model.doc_to_compliance_json``'s
-  own docstring for the same note).
-* Every ``SystemExit`` the original raised is now a ``click.ClickException``,
-  since this module backs CLI commands.
+This module pulls and pushes both, and handles the case where several
+runs try to update the same record at the same time.
 
-``slan_cuan.oci`` has no ``resolve`` primitive (adding one is out of scope
-for this plan, and ``oci.pull`` does not return a digest), so
-``_resolve_oras_digest`` below shells out to ``oras resolve`` directly --
-a private stopgap, not a shared primitive, mirroring the original script's
-``oras_resolve_digest`` (lines 706-711).
+Pushing to a registry tag never fails when two writers collide: the last
+one silently wins. So after each push we read the record back and check that
+our version is the live one. If it isn't, we start again, up to a limited
+number of retries. This catches most lost updates, but it is not a true lock,
+and a writer that lands just after our check can still be missed.
+
+Older documents were published under a different tag format. When a
+document isn't found under the current tag, we also look under the old one,
+so those packages are not mistaken for ones that were never recorded.
+
+Other things worth knowing:
+
+* Callers pass in the registry prefix and URL. This module never reads
+  environment variables, and it does not trim the registry URL.
+* Errors are raised as click exceptions, because these functions back CLI
+  commands.
+* Finding a record's digest means running the ``oras`` command-line tool
+  directly. This is a temporary workaround, since the shared OCI helpers
+  can't do it yet.
 """
 
 from __future__ import annotations

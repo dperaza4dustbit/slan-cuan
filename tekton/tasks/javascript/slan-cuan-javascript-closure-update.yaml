@@ -13,47 +13,25 @@ metadata:
     tekton.dev/tags: "release,javascript,pulp,closure,compliance"
 spec:
   description: >-
-    Publish TL npm closure metadata after Pulp upload: for each assess
-    *.tl-compliance.json sidecar under FILES_DIR, push per-package compliance
-    OCI and update the global closure index on Quay, using
-    `slan-cuan javascript closure update`.
+    Records a newly released npm package in the compliance system, after it
+    has been uploaded to Pulp.
 
-    Replaces the bash-script-based upload-npm-closure Task
-    (`npm-release-closure-update` in the old slan-cuan image). Unlike that
-    wrapper, `slan-cuan javascript closure update` itself only handles one sidecar
-    per invocation (matching `update-npm-closure update`'s own scope, which
-    it ported) -- the discovery-and-loop over every
-    `*.tl-compliance.json` under FILES_DIR that the old wrapper did is
-    reproduced here as a bash `script:` step on the same `slan-cuan` image
-    (which has `slan-cuan` on PATH and bash from its `task-runner` base),
-    invoking the CLI once per file. `find ... | sort -u` and "fail the whole
-    step on the first failed file" both match the old wrapper's behavior
-    exactly (no best-effort/partial-success tolerance the way
-    slan-cuan-javascript-upload has per-file). The single global PULP_CONTENT_HREF
-    param is carried over unchanged too: it is normally unset, letting
-    `cas_publish_compliance` resolve each package's Pulp href from the repo
-    itself.
+    The package files come with a compliance sidecar (`*.tl-compliance.json`).
+    For each one found under the files directory, this Task runs
+    `slan-cuan javascript closure update`, which publishes the package's
+    compliance document to an OCI registry, refreshes the packages that were
+    waiting on it, and updates the shared closure index. The sidecars are
+    processed one at a time. The Task fails if none are found, and stops at
+    the first one that fails.
 
-    Pulp credentials are injected from SERVICE_ACCOUNT_SECRET_NAME's
-    username/password keys via secretKeyRef, the same pattern
-    slan-cuan-javascript-upload.yaml uses (replacing the old Task's
-    /etc/service-account-secret volume mount). The rest of the shared Pulp
-    connection option block (cert auth via PULP_CERT_SECRET mounted at
-    /certs/client, task timeouts, custom headers, INSECURE) is wired with
-    the same params as slan-cuan-javascript-upload.yaml. OCI registry auth for the
-    compliance-document/index pushes is not plumbed through
-    ORAS_OPTIONS/select-oci-auth the way the old wrapper did it; like the
-    other slan-cuan Tasks, it relies on Tekton creds-init populating
-    $HOME/.docker/config.json (HOME=/var/workdir below), which bare `oras`
-    reads by default.
+    Pulp credentials come from the Secret named by
+    SERVICE_ACCOUNT_SECRET_NAME (keys `username` and `password`). Registry
+    credentials for the OCI pushes are not set up here. They come from the
+    standard Tekton credential setup, as in the other slan-cuan Tasks.
 
-    COMPLIANCE_IMAGE_PREFIX, CLOSURE_INDEX_IMAGE, and TL_NPM_REGISTRY_URL
-    were hardcoded directly in the old Task's stepTemplate env (unlike
-    slan-cuan-javascript-extract/slan-cuan-javascript-upload, which already exposed their
-    equivalents as params) -- an asymmetry called out in the npm-scripts-
-    refactor design doc. They are now params here too, defaulting to the
-    exact values the old Task hardcoded, so no caller needs to change
-    anything on day one.
+    PULP_CONTENT_HREF is normally left empty, so each package's Pulp location
+    is looked up automatically. If it is set, the same value is used for every
+    sidecar, so only set it when processing a single package.
   params:
     - name: SERVICE_ACCOUNT_SECRET_NAME
       type: string
