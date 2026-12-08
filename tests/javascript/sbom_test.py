@@ -519,6 +519,8 @@ class TestPublishSbom:
             "sha256:" + "22" * 32,
         ]
         client = MagicMock()
+        client.get_labels.return_value = {}
+        content_href = "/pulp/content/1/"
         tgz = tmp_path / "pkg.tgz"
         tgz.write_bytes(b"x")
         secret = tmp_path / "cosign"
@@ -528,7 +530,7 @@ class TestPublishSbom:
         digest = publish_sbom(
             client,
             tgz,
-            "/pulp/content/1/",
+            content_href,
             name="express",
             version="4.22.0",
             sbom_image_prefix="quay.io/org/compliance:unused",
@@ -546,11 +548,13 @@ class TestPublishSbom:
         assert mock_push.call_count == 2
         cdx_call = mock_push.call_args_list[0]
         assert cdx_call.kwargs["media_type"] == DEFAULT_SBOM_ARTIFACT_TYPE
+        client.get_labels.assert_called_once_with(content_href)
         client.set_labels.assert_called_once()
         labels = client.set_labels.call_args[0][1]
         assert labels["lw.sbom_oci_digest"] == digest
         assert labels["lw.sbom_attestation_oci_digest"] == "sha256:" + "22" * 32
         assert labels["lw.oci_registry_base"] == "quay.io/org/compliance"
+        assert "tl.sbom_oci_digest" not in labels
 
     @patch("slan_cuan.javascript.sbom.find_matching_sbom")
     def test_publish_404_on_labels_is_click_error(

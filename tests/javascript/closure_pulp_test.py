@@ -127,13 +127,32 @@ class TestSyncContentPulpLabels:
         client.set_label.assert_not_called()
         assert client.get_labels.call_count == 1
 
+    def test_sync_labels_noop_when_legacy_tl_labels_satisfied(self):
+        """tl.*-only labels satisfy the sync via get_label fallback."""
+        client = Mock()
+        client.get_labels.return_value = {
+            "tl.compliance_oci_digest": DIGEST,
+            "tl.compliance_level": "L2",
+        }
+        sync_content_pulp_labels(
+            client,
+            CONTENT_HREF,
+            REPO_VERSION_HREF,
+            "pkg",
+            "1.0.0",
+            "L2",
+            DIGEST,
+        )
+        client.set_label.assert_not_called()
+
     def test_sync_labels_claims_digest_then_raises_level(self):
         """Claims the digest first, then raises the level, in that order."""
         client = Mock()
         client.get_labels.side_effect = [
             {},
-            {COMPLIANCE_DIGEST_LABEL: DIGEST},
-            {COMPLIANCE_DIGEST_LABEL: DIGEST},
+            {COMPLIANCE_DIGEST_LABEL: DIGEST},  # after digest claim
+            {COMPLIANCE_DIGEST_LABEL: DIGEST},  # before level write
+            {COMPLIANCE_DIGEST_LABEL: DIGEST},  # raise_compliance prefix read
             {COMPLIANCE_DIGEST_LABEL: DIGEST, COMPLIANCE_LABEL: "L2"},
         ]
         sync_content_pulp_labels(
@@ -145,11 +164,26 @@ class TestSyncContentPulpLabels:
             "L2",
             DIGEST,
         )
-        assert client.set_label.call_count == 2
         keys = [c.args[1] for c in client.set_label.call_args_list]
         assert keys == [COMPLIANCE_DIGEST_LABEL, COMPLIANCE_LABEL]
         assert client.set_label.call_args_list[0].args[2] == DIGEST
         assert client.set_label.call_args_list[1].args[2] == "L2"
+
+    def test_sync_labels_updates_tl_digest_in_place_for_legacy_unit(self):
+        """tl.*-only units keep writing tl.* (digest + level), never lw.*."""
+        client = _CasEnforcingClient(
+            {
+                "tl.compliance_oci_digest": OTHER_DIGEST,
+                "tl.compliance_level": "L1",
+            }
+        )
+        sync_content_pulp_labels(
+            client, CONTENT_HREF, REPO_VERSION_HREF, "pkg", "1.0.0", "L2", DIGEST
+        )
+        assert client.labels["tl.compliance_oci_digest"] == DIGEST
+        assert client.labels["tl.compliance_level"] == "L2"
+        assert COMPLIANCE_DIGEST_LABEL not in client.labels
+        assert COMPLIANCE_LABEL not in client.labels
 
     def test_sync_labels_noop_when_digest_and_level_already_match(self):
         """Fast-path no-op: digest matches and level already meets desired."""
@@ -227,8 +261,9 @@ class TestSyncContentPulpLabels:
                 DIGEST,
                 max_retries=3,
             )
-        assert client.set_label.call_count == 1
-        assert client.set_label.call_args.args[1] == COMPLIANCE_DIGEST_LABEL
+        keys = [c.args[1] for c in client.set_label.call_args_list]
+        assert keys == [COMPLIANCE_DIGEST_LABEL]
+        assert keys[0] == COMPLIANCE_DIGEST_LABEL
         assert client.get_labels.call_count == 2
         mock_sleep.assert_not_called()
 
@@ -247,6 +282,7 @@ class TestSyncContentPulpLabels:
             {},  # initial read: unclaimed
             {COMPLIANCE_DIGEST_LABEL: DIGEST},  # post-claim verify: ours
             {COMPLIANCE_DIGEST_LABEL: DIGEST},  # before level write: ours
+            {COMPLIANCE_DIGEST_LABEL: DIGEST},  # raise_compliance prefix read
             # final verify: a concurrent writer claimed after us
             {COMPLIANCE_DIGEST_LABEL: OTHER_DIGEST, COMPLIANCE_LABEL: "L2"},
         ]
@@ -272,7 +308,7 @@ class TestSyncContentPulpLabels:
         # Our digest claim + our level write only; nothing after the
         # foreign digest was seen.
         assert keys == [COMPLIANCE_DIGEST_LABEL, COMPLIANCE_LABEL]
-        assert client.get_labels.call_count == 4
+        assert client.get_labels.call_count == 5
         mock_sleep.assert_not_called()
 
     def test_sync_labels_raises_on_foreign_digest_before_level_write(self):
@@ -314,6 +350,7 @@ class TestSyncContentPulpLabels:
             {},
             {COMPLIANCE_DIGEST_LABEL: DIGEST},
             {COMPLIANCE_DIGEST_LABEL: DIGEST},
+            {COMPLIANCE_DIGEST_LABEL: DIGEST},  # raise_compliance prefix read
             {COMPLIANCE_DIGEST_LABEL: DIGEST},  # final verify: level lags
             {COMPLIANCE_DIGEST_LABEL: OTHER_DIGEST},  # round 2 start
         ]
@@ -374,12 +411,18 @@ class TestSyncContentPulpLabels:
             "",
             DIGEST,
         )
-        client.set_label.assert_called_once_with(
-            CONTENT_HREF,
-            COMPLIANCE_DIGEST_LABEL,
-            DIGEST,
-            cas_digest="",
-            cas_label_key=COMPLIANCE_DIGEST_LABEL,
+        keys = [c.args[1] for c in client.set_label.call_args_list]
+        assert keys == [COMPLIANCE_DIGEST_LABEL]
+        assert client.set_label.call_args_list[0] == (
+            (
+                CONTENT_HREF,
+                COMPLIANCE_DIGEST_LABEL,
+                DIGEST,
+            ),
+            {
+                "cas_digest": "",
+                "cas_label_key": COMPLIANCE_DIGEST_LABEL,
+            },
         )
 
     def test_sync_labels_replaces_prior_digest_under_real_cas(self):
@@ -468,6 +511,7 @@ class TestSyncContentPulpLabels:
             {},
             {COMPLIANCE_DIGEST_LABEL: DIGEST},
             {COMPLIANCE_DIGEST_LABEL: DIGEST},
+            {COMPLIANCE_DIGEST_LABEL: DIGEST},  # raise_compliance prefix read
         ]
         client.find_by_name_version.return_value = None
 
@@ -496,6 +540,7 @@ class TestSyncContentPulpLabels:
             {},
             {COMPLIANCE_DIGEST_LABEL: DIGEST},
             {COMPLIANCE_DIGEST_LABEL: DIGEST},
+            {COMPLIANCE_DIGEST_LABEL: DIGEST},  # raise_compliance prefix read
         ]
 
         def _set_label(href, key, value, **kwargs):
@@ -561,7 +606,8 @@ class TestSyncContentPulpLabels:
             {},
             {COMPLIANCE_DIGEST_LABEL: DIGEST},
             {COMPLIANCE_DIGEST_LABEL: DIGEST},
-            {COMPLIANCE_DIGEST_LABEL: DIGEST},
+            {COMPLIANCE_DIGEST_LABEL: DIGEST},  # raise_compliance prefix read
+            {COMPLIANCE_DIGEST_LABEL: DIGEST},  # final: level lags
             {COMPLIANCE_DIGEST_LABEL: DIGEST, COMPLIANCE_LABEL: "L2"},
         ]
         with patch("slan_cuan.javascript.closure_pulp.time.sleep") as mock_sleep:
@@ -574,7 +620,7 @@ class TestSyncContentPulpLabels:
                 "L2",
                 DIGEST,
             )
-        assert client.get_labels.call_count == 5
+        assert client.get_labels.call_count == 6
         assert mock_sleep.call_count == 1
         assert client.set_label.call_count == 2
 

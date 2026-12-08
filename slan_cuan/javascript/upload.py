@@ -23,6 +23,7 @@ from slan_cuan.javascript.closure_model import (
     node_key,
 )
 from slan_cuan.javascript.metadata import read_package_metadata
+from slan_cuan.javascript.pulp_labels import expand_for_write
 from slan_cuan.javascript.sbom import publish_sbom, snapshot_auth_file
 from slan_cuan.models import GlobalContext
 from slan_cuan.oci import OrasError
@@ -532,7 +533,9 @@ def _process_one_inner(
         _replace_existing_content(client, repo_href, content_href)
 
     labels = (
-        {COMPLIANCE_LABEL_KEY: compliance_level} if compliance_level else None
+        expand_for_write({COMPLIANCE_LABEL_KEY: compliance_level})
+        if compliance_level
+        else None
     )
     content_unit = client.upload_content(tgz_path, name, version, labels=labels)
     client.modify_repository(repo_href, [content_unit.pulp_href])

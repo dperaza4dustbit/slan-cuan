@@ -34,6 +34,7 @@ import click
 
 from slan_cuan.http import parse_custom_headers
 from slan_cuan.javascript import closure_model, closure_oci, closure_pulp
+from slan_cuan.javascript.pulp_labels import get_label
 from slan_cuan.javascript.semver import max_satisfying
 from slan_cuan.models import GlobalContext
 from slan_cuan.pulp.clients.npm import PulpNpmClient
@@ -275,7 +276,7 @@ def tl_level_for_key(
     if not content:
         return None
     labels = content.get("pulp_labels") or {}
-    level = labels.get(closure_pulp.COMPLIANCE_LABEL)
+    level = get_label(labels, closure_pulp.COMPLIANCE_LABEL)
     if level:
         return str(level)
     doc, _ = closure_oci.pull_compliance_doc(

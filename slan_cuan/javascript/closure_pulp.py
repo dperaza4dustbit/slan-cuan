@@ -40,11 +40,18 @@ from collections.abc import Callable, Iterator
 import click
 
 from slan_cuan.javascript.closure_model import node_key
+from slan_cuan.javascript.pulp_labels import (
+    get_label,
+    key_for_prefix,
+    resolve_prefix,
+)
 from slan_cuan.pulp.clients.npm import PulpNpmClient
 from slan_cuan.pulp.constants import NPM_CONTENT_API_PATH_TEMPLATE
 from slan_cuan.pulp.exceptions import PulpError
 
 #: Pulp label recording a package's sticky compliance level (L1/L2/L3).
+#: Canonical ``lw.*`` key; storage may be ``tl.*`` on legacy units via
+#: :mod:`slan_cuan.javascript.pulp_labels`.
 COMPLIANCE_LABEL = "lw.compliance_level"
 
 #: Pulp label recording the OCI digest a compliance-level claim is pinned
@@ -221,7 +228,7 @@ def _assert_digest_or_race(
         click.ClickException: A foreign or empty digest is present.
 
     """
-    cur_digest = normalize_digest(labels.get(COMPLIANCE_DIGEST_LABEL, ""))
+    cur_digest = normalize_digest(get_label(labels, COMPLIANCE_DIGEST_LABEL))
     if cur_digest == desired_digest:
         return
     if cur_digest:
@@ -242,18 +249,17 @@ def _claim_compliance_digest(
     content_href: str,
     desired_digest: str,
     key: str,
-    observed_digest: str,
+    labels: dict[str, str],
 ) -> None:
-    """Swap the digest label ``observed_digest`` -> ``desired_digest`` and verify.
+    """Swap the digest label ``observed`` -> ``desired_digest`` and verify.
 
-    ``observed_digest`` is the raw label value read at the start of this
-    round (``""`` if unset). It is passed as ``cas_digest`` so
-    ``client.set_label`` writes only if the label still holds that value (or
-    is empty) -- "swap old -> new, fail if old changed". Passing
-    ``desired_digest`` here instead would make the CAS reject every
-    replacement of a prior digest, which is exactly the normal case when a
-    release (or a parent promotion in ``npm closure update``) publishes a new
-    compliance document for a content unit that already carries one.
+    Uses the content unit's active prefix family (``lw.*`` or ``tl.*``) so
+    a package that already carries ``tl.compliance_oci_digest`` is updated
+    in place on that key — no dual-write, no delete of the other family.
+
+    The observed value is whatever is on that storage key (``""`` if
+    unset). It is passed as ``cas_digest`` so ``client.set_label`` writes
+    only if the label still holds that value (or is empty).
 
     The post-write re-read/assert below still runs afterwards:
     ``set_label``'s own CAS check is a client-side read-then-write, not a
@@ -266,27 +272,29 @@ def _claim_compliance_digest(
             any other Pulp error writing the digest label.
 
     """
+    digest_key = key_for_prefix(COMPLIANCE_DIGEST_LABEL, resolve_prefix(labels))
+    observed_digest = labels.get(digest_key, "")
     try:
         client.set_label(
             content_href,
-            COMPLIANCE_DIGEST_LABEL,
+            digest_key,
             desired_digest,
             cas_digest=observed_digest,
-            cas_label_key=COMPLIANCE_DIGEST_LABEL,
+            cas_label_key=digest_key,
         )
     except PulpError as exc:
         if exc.status_code == 404:
             raise ContentGone from exc
         raise click.ClickException(
             f"Pulp label CAS write failed for {key} "
-            f"({COMPLIANCE_DIGEST_LABEL} -> {desired_digest}): {exc}"
+            f"({digest_key} -> {desired_digest}): {exc}"
         ) from exc
     click.echo(
-        f"Updated {key} Pulp label {COMPLIANCE_DIGEST_LABEL} -> {desired_digest}",
+        f"Updated {key} Pulp label {digest_key} -> {desired_digest}",
         err=True,
     )
-    labels = read_pulp_labels(client, content_href)
-    _assert_digest_or_race(labels, desired_digest, key, "after digest write")
+    fresh = read_pulp_labels(client, content_href)
+    _assert_digest_or_race(fresh, desired_digest, key, "after digest write")
 
 
 def _reread_holding_digest(
@@ -305,7 +313,7 @@ def _reread_holding_digest(
     """
     labels = read_pulp_labels(client, content_href)
     _assert_digest_or_race(labels, desired_digest, key, context)
-    return labels.get(COMPLIANCE_LABEL) or ""
+    return get_label(labels, COMPLIANCE_LABEL)
 
 
 def _write_pulp_label(
@@ -343,12 +351,15 @@ def raise_compliance_level_if_higher(
 
     Skips the write when a concurrent release already set a higher level
     (e.g. L3 while we wanted L2) -- levels are never written downward.
+    Storage key follows the unit's active prefix (``lw.*`` or ``tl.*``).
     """
     target_level = monotone_target_level(cur_level, desired_level)
     if level_rank(cur_level) < level_rank(target_level):
-        _write_pulp_label(client, content_href, COMPLIANCE_LABEL, target_level)
+        labels = read_pulp_labels(client, content_href)
+        level_key = key_for_prefix(COMPLIANCE_LABEL, resolve_prefix(labels))
+        _write_pulp_label(client, content_href, level_key, target_level)
         click.echo(
-            f"Updated {key} Pulp label {COMPLIANCE_LABEL} -> {target_level} "
+            f"Updated {key} Pulp label {level_key} -> {target_level} "
             f"(was {cur_level or '<unset>'})",
             err=True,
         )
@@ -443,8 +454,10 @@ def sync_content_pulp_labels(
                 _assert_digest_or_race(
                     labels, desired_digest, key, f"retry round {attempt + 1}"
                 )
-            cur_digest = normalize_digest(labels.get(COMPLIANCE_DIGEST_LABEL, ""))
-            cur_level = labels.get(COMPLIANCE_LABEL) or ""
+            cur_digest = normalize_digest(
+                get_label(labels, COMPLIANCE_DIGEST_LABEL)
+            )
+            cur_level = get_label(labels, COMPLIANCE_LABEL)
 
             if _labels_already_satisfied(
                 cur_digest, cur_level, desired_digest, desired_level
@@ -457,7 +470,7 @@ def sync_content_pulp_labels(
                     content_href,
                     desired_digest,
                     key,
-                    labels.get(COMPLIANCE_DIGEST_LABEL, ""),
+                    labels,
                 )
             holding = True
 

@@ -27,6 +27,7 @@ from slan_cuan.javascript.attestation import (
     oci_package_tag,
     sign_blob,
 )
+from slan_cuan.javascript.pulp_labels import expand_for_write
 from slan_cuan.models import parse_image_ref
 from slan_cuan.pulp.clients.npm import PulpNpmClient
 from slan_cuan.pulp.exceptions import PulpError
@@ -569,15 +570,19 @@ def publish_sbom(
         click.echo(f"  SBOM attestation digest: {att_digest}")
 
         try:
+            existing = client.get_labels(content_href)
             client.set_labels(
                 content_href,
-                {
-                    _LABEL_OCI_REGISTRY_BASE: registry_base,
-                    _LABEL_SBOM_OCI_DIGEST: digest,
-                    _LABEL_SBOM_ARTIFACT_TYPE: artifact_type,
-                    _LABEL_SBOM_ATTESTATION_OCI_DIGEST: att_digest,
-                    _LABEL_SBOM_ATTESTATION_PREDICATE_TYPE: predicate_type,
-                },
+                expand_for_write(
+                    {
+                        _LABEL_OCI_REGISTRY_BASE: registry_base,
+                        _LABEL_SBOM_OCI_DIGEST: digest,
+                        _LABEL_SBOM_ARTIFACT_TYPE: artifact_type,
+                        _LABEL_SBOM_ATTESTATION_OCI_DIGEST: att_digest,
+                        _LABEL_SBOM_ATTESTATION_PREDICATE_TYPE: predicate_type,
+                    },
+                    existing_labels=existing,
+                ),
             )
         except PulpError as exc:
             if exc.status_code == 404:
