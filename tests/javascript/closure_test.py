@@ -167,6 +167,14 @@ def mocks():
         )
         tl_level_for_key.return_value = "L3"
 
+        auth_path = Path("/tmp/slan-cuan-closure-auth-test.json")
+        snapshot_auth_file = stack.enter_context(
+            patch(
+                "slan_cuan.javascript.closure.snapshot_auth_file",
+                return_value=auth_path,
+            )
+        )
+
         yield SimpleNamespace(
             client=client,
             client_cls=client_cls,
@@ -177,6 +185,8 @@ def mocks():
             publish_compliance_doc=publish_compliance_doc,
             publish_index=publish_index,
             pull_compliance_doc=pull_compliance_doc,
+            snapshot_auth_file=snapshot_auth_file,
+            auth_path=auth_path,
             list_repo_packages=list_repo_packages,
             find_content_in_repo=find_content_in_repo,
             drain=drain,
@@ -187,6 +197,34 @@ def mocks():
 
 class TestUpdateCommand:
     """CLI-level tests for `slan-cuan npm closure update`."""
+
+    def test_update_command_threads_select_oci_auth_file(
+        self, runner: CliRunner, tmp_path: Path, mocks: SimpleNamespace
+    ) -> None:
+        """Registry auth from select-oci-auth is passed to every OCI call."""
+        sidecar = _write_sidecar(tmp_path)
+        result = runner.invoke(
+            main,
+            [
+                "javascript",
+                "closure",
+                "update",
+                "--sidecar",
+                str(sidecar),
+                *_PULP_ARGS,
+                *_OCI_ARGS,
+            ],
+        )
+        assert result.exit_code == 0, result.output
+        mocks.snapshot_auth_file.assert_called_once()
+        assert mocks.pull_index.call_args.kwargs["auth_file"] == mocks.auth_path
+        assert (
+            mocks.cas_publish_compliance.call_args.kwargs["auth_file"]
+            == mocks.auth_path
+        )
+        assert (
+            mocks.cas_push_index.call_args.kwargs["auth_file"] == mocks.auth_path
+        )
 
     def test_update_command_prints_summary_json(
         self, runner: CliRunner, tmp_path: Path, mocks: SimpleNamespace
@@ -796,6 +834,12 @@ class TestRebalanceBatchedDependencyResolution:
                     return_value=({"revision": 1}, INDEX_DIGEST),
                 )
             )
+            stack.enter_context(
+                patch(
+                    "slan_cuan.javascript.closure.snapshot_auth_file",
+                    return_value=None,
+                )
+            )
 
             result = runner.invoke(
                 main,
@@ -1102,9 +1146,15 @@ class TestShowCommand:
         self, runner: CliRunner
     ) -> None:
         """No compliance doc in OCI raises a ClickException."""
-        with patch(
-            "slan_cuan.javascript.closure.closure_oci.pull_compliance_doc",
-            return_value=(None, None),
+        with (
+            patch(
+                "slan_cuan.javascript.closure.snapshot_auth_file",
+                return_value=None,
+            ),
+            patch(
+                "slan_cuan.javascript.closure.closure_oci.pull_compliance_doc",
+                return_value=(None, None),
+            ),
         ):
             result = runner.invoke(
                 main,
@@ -1132,9 +1182,15 @@ class TestShowIndexCommand:
     ) -> None:
         """show-index prints the pulled digest and index verbatim as JSON."""
         index = {"schema_version": 1, "revision": 2, "entries": {}}
-        with patch(
-            "slan_cuan.javascript.closure.closure_oci.pull_index",
-            return_value=(index, DIGEST),
+        with (
+            patch(
+                "slan_cuan.javascript.closure.snapshot_auth_file",
+                return_value=None,
+            ),
+            patch(
+                "slan_cuan.javascript.closure.closure_oci.pull_index",
+                return_value=(index, DIGEST),
+            ),
         ):
             result = runner.invoke(
                 main, ["javascript", "closure", "show-index", *_OCI_ARGS]

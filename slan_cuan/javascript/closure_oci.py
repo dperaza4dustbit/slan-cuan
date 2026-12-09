@@ -122,7 +122,7 @@ def closure_index_image_ref(
     return f"{base}/npm-closure-index:latest"
 
 
-def _resolve_oras_digest(image_ref: str) -> str:
+def _resolve_oras_digest(image_ref: str, *, auth_file: Path | None = None) -> str:
     """Shell out to ``oras resolve`` to get an image reference's digest.
 
     Stopgap for the fact that ``slan_cuan.oci`` has no ``resolve``
@@ -137,8 +137,11 @@ def _resolve_oras_digest(image_ref: str) -> str:
             from a hard failure the same way it already does for pulls.
 
     """
+    cmd = ["oras", "resolve", image_ref]
+    if auth_file:
+        cmd.extend(["--registry-config", str(auth_file)])
     proc = subprocess.run(
-        ["oras", "resolve", image_ref],
+        cmd,
         capture_output=True,
         text=True,
         check=False,
@@ -227,7 +230,7 @@ def pull_json_artifact(
 
     """
     try:
-        digest = _resolve_oras_digest(image_ref)
+        digest = _resolve_oras_digest(image_ref, auth_file=auth_file)
     except oci.OrasError as exc:
         if _is_oras_not_found(exc):
             return None, None
@@ -265,7 +268,11 @@ def pull_json_artifact(
 
 
 def _pull_legacy_compliance_json(
-    name: str, version: str, compliance_image_prefix: str
+    name: str,
+    version: str,
+    compliance_image_prefix: str,
+    *,
+    auth_file: Path | None = None,
 ) -> tuple[dict | None, str | None]:
     """Pull a compliance document from the legacy bash-tool tag, if valid.
 
@@ -279,7 +286,9 @@ def _pull_legacy_compliance_json(
     )
     if legacy_ref is None:
         return None, None
-    raw, digest = pull_json_artifact(legacy_ref, ".tl-compliance.json")
+    raw, digest = pull_json_artifact(
+        legacy_ref, ".tl-compliance.json", auth_file=auth_file
+    )
     if raw is None:
         return None, None
     if raw.get("name") != name or raw.get("version") != version:
@@ -292,6 +301,8 @@ def pull_compliance_doc(
     version: str,
     compliance_image_prefix: str,
     pulp_href_fallback: str = "",
+    *,
+    auth_file: Path | None = None,
 ) -> tuple[dict | None, str | None]:
     """Pull and normalize a package's compliance document, if one exists.
 
@@ -304,10 +315,14 @@ def pull_compliance_doc(
     raw, digest = pull_json_artifact(
         compliance_image_ref(name, version, compliance_image_prefix),
         ".tl-compliance.json",
+        auth_file=auth_file,
     )
     if raw is None:
         raw, digest = _pull_legacy_compliance_json(
-            name, version, compliance_image_prefix
+            name,
+            version,
+            compliance_image_prefix,
+            auth_file=auth_file,
         )
     if raw is None:
         return None, None
@@ -318,7 +333,10 @@ def pull_compliance_doc(
 
 
 def pull_index(
-    compliance_image_prefix: str, closure_index_image: str = ""
+    compliance_image_prefix: str,
+    closure_index_image: str = "",
+    *,
+    auth_file: Path | None = None,
 ) -> tuple[dict, str | None]:
     """Pull and normalize the global closure index.
 
@@ -328,6 +346,7 @@ def pull_index(
     raw, digest = pull_json_artifact(
         closure_index_image_ref(compliance_image_prefix, closure_index_image),
         INDEX_FILENAME,
+        auth_file=auth_file,
     )
     if raw is None:
         return closure_model.empty_index(), None
@@ -372,6 +391,7 @@ def publish_compliance_doc(
     *,
     compliance_image_prefix: str,
     registry_url: str,
+    auth_file: Path | None = None,
 ) -> str:
     """Push a compliance document and sync its Pulp CAS labels.
 
@@ -396,6 +416,7 @@ def publish_compliance_doc(
         closure_model.compliance_filename(doc["name"], doc["version"]),
         payload,
         artifact_type=COMPLIANCE_ARTIFACT_TYPE,
+        auth_file=auth_file,
     )
     href = doc.get("pulp_href")
     if not href:
@@ -424,6 +445,7 @@ def publish_index(
     compliance_image_prefix: str,
     closure_index_image: str = "",
     expected_revision: int | None = None,
+    auth_file: Path | None = None,
 ) -> tuple[dict, str]:
     """Normalize, revision-bump, and push the global closure index.
 
@@ -447,6 +469,7 @@ def publish_index(
         INDEX_FILENAME,
         index,
         artifact_type=_CLOSURE_INDEX_ARTIFACT_TYPE,
+        auth_file=auth_file,
     )
     return index, digest
 
@@ -469,6 +492,7 @@ def cas_push_index(
     compliance_image_prefix: str,
     closure_index_image: str = "",
     max_retries: int | None = None,
+    auth_file: Path | None = None,
 ) -> tuple[dict, str]:
     """Pull-mutate-push the closure index with optimistic-concurrency retry.
 
@@ -501,7 +525,11 @@ def cas_push_index(
     result: dict[str, tuple[dict, str]] = {}
 
     def _round(_attempt: int) -> tuple[bool, str]:
-        index, _digest = pull_index(compliance_image_prefix, closure_index_image)
+        index, _digest = pull_index(
+            compliance_image_prefix,
+            closure_index_image,
+            auth_file=auth_file,
+        )
         expected = index["revision"]
         updated = mutator(copy.deepcopy(index))
         updated["revision"] = expected
@@ -511,11 +539,14 @@ def cas_push_index(
                 compliance_image_prefix=compliance_image_prefix,
                 closure_index_image=closure_index_image,
                 expected_revision=expected,
+                auth_file=auth_file,
             )
         except oci.OrasError as exc:
             return False, str(exc)
         current, current_digest = pull_index(
-            compliance_image_prefix, closure_index_image
+            compliance_image_prefix,
+            closure_index_image,
+            auth_file=auth_file,
         )
         if _index_push_verified(pushed, digest, current, current_digest):
             result["value"] = (pushed, digest)
@@ -571,6 +602,7 @@ def cas_publish_compliance(
     compliance_image_prefix: str,
     registry_url: str,
     max_retries: int | None = None,
+    auth_file: Path | None = None,
 ) -> str:
     """Publish a compliance document with revision-conflict retry.
 
@@ -604,7 +636,11 @@ def cas_publish_compliance(
 
     def _round(_attempt: int) -> tuple[bool, str]:
         existing, _ = pull_compliance_doc(
-            name, version, compliance_image_prefix, doc.get("pulp_href") or ""
+            name,
+            version,
+            compliance_image_prefix,
+            doc.get("pulp_href") or "",
+            auth_file=auth_file,
         )
         if existing:
             expected_rev = int(existing.get("compliance_revision") or 1)
@@ -623,9 +659,14 @@ def cas_publish_compliance(
             repo,
             compliance_image_prefix=compliance_image_prefix,
             registry_url=registry_url,
+            auth_file=auth_file,
         )
         verify, _ = pull_compliance_doc(
-            name, version, compliance_image_prefix, doc.get("pulp_href") or ""
+            name,
+            version,
+            compliance_image_prefix,
+            doc.get("pulp_href") or "",
+            auth_file=auth_file,
         )
         if verify and int(verify.get("compliance_revision") or 0) >= int(
             doc.get("compliance_revision") or 0

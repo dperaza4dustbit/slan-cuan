@@ -165,8 +165,8 @@ spec:
       runAsUser: 1001
     env:
       # Writable HOME so Tekton creds-init can copy SA dockerconfig secrets
-      # to $HOME/.docker/config.json (read by bare `oras` for registry auth
-      # on the compliance-document/index pushes).
+      # to $HOME/.docker/config.json (select-oci-auth in the closure step
+      # for compliance-document/index pushes, batch parity).
       - name: HOME
         value: /var/workdir
     volumeMounts:

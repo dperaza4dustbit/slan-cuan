@@ -392,6 +392,59 @@ class TestUploadCommand:
         assert result.exit_code == 0, result.output
         mocks.client.set_label.assert_not_called()
 
+    def test_upload_skip_path_does_not_downgrade_legacy_tl_compliance_label(
+        self, runner: CliRunner, tmp_path: Path, mocks: SimpleNamespace
+    ) -> None:
+        """tl.*-only units must not be downgraded via a blind lw.* read.
+
+        Older content stores compliance under tl.compliance_level. Reading
+        only lw.compliance_level would see unset and could overwrite L3
+        with a stale sidecar L1 on the identical-content skip path.
+        """
+        files_dir = tmp_path / "files"
+        _touch_tgz(files_dir, "pkg-1.0.0.tgz")
+        (files_dir / "pkg-1.0.0.tl-compliance.json").write_text(
+            json.dumps({"compliance_level": "L1"})
+        )
+        mocks.read_metadata.return_value = ("pkg", "1.0.0")
+        existing_href = "/api/v3/content/npm/packages/existing/"
+        mocks.client.find_by_name_version.return_value = {
+            "pulp_href": existing_href,
+            "artifact": "/api/v3/artifacts/abc/",
+        }
+        mocks.client.get_artifact_sha256.return_value = "localsha"
+        mocks.client.get_labels.return_value = {"tl.compliance_level": "L3"}
+
+        result = runner.invoke(main, [*_BASE_ARGS, "--files-dir", str(files_dir)])
+
+        assert result.exit_code == 0, result.output
+        mocks.client.set_label.assert_not_called()
+
+    def test_upload_skip_path_raises_legacy_tl_compliance_label_in_place(
+        self, runner: CliRunner, tmp_path: Path, mocks: SimpleNamespace
+    ) -> None:
+        """A higher sidecar level updates tl.* in place, never writes lw.*."""
+        files_dir = tmp_path / "files"
+        _touch_tgz(files_dir, "pkg-1.0.0.tgz")
+        (files_dir / "pkg-1.0.0.tl-compliance.json").write_text(
+            json.dumps({"compliance_level": "L3"})
+        )
+        mocks.read_metadata.return_value = ("pkg", "1.0.0")
+        existing_href = "/api/v3/content/npm/packages/existing/"
+        mocks.client.find_by_name_version.return_value = {
+            "pulp_href": existing_href,
+            "artifact": "/api/v3/artifacts/abc/",
+        }
+        mocks.client.get_artifact_sha256.return_value = "localsha"
+        mocks.client.get_labels.return_value = {"tl.compliance_level": "L1"}
+
+        result = runner.invoke(main, [*_BASE_ARGS, "--files-dir", str(files_dir)])
+
+        assert result.exit_code == 0, result.output
+        mocks.client.set_label.assert_called_once_with(
+            existing_href, "tl.compliance_level", "L3"
+        )
+
     def test_upload_skip_path_raises_compliance_label_when_current_lower(
         self, runner: CliRunner, tmp_path: Path, mocks: SimpleNamespace
     ) -> None:

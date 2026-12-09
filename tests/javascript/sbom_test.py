@@ -527,6 +527,8 @@ class TestPublishSbom:
         secret.mkdir()
         (secret / "cosign.key").write_text("key")
 
+        auth = tmp_path / "auth.json"
+        auth.write_text("{}")
         digest = publish_sbom(
             client,
             tgz,
@@ -542,12 +544,15 @@ class TestPublishSbom:
             builder_id="https://konflux-ci.dev/calunga",
             cache_dir=tmp_path / "cache",
             repository_url=_REPO_URL,
+            auth_file=auth,
         )
 
         assert digest == "sha256:" + "11" * 32
         assert mock_push.call_count == 2
         cdx_call = mock_push.call_args_list[0]
         assert cdx_call.kwargs["media_type"] == DEFAULT_SBOM_ARTIFACT_TYPE
+        assert cdx_call.kwargs["auth_file"] == auth
+        assert mock_push.call_args_list[1].kwargs["auth_file"] == auth
         client.get_labels.assert_called_once_with(content_href)
         client.set_labels.assert_called_once()
         labels = client.set_labels.call_args[0][1]
