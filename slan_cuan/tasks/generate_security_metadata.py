@@ -18,9 +18,23 @@ from uuid import UUID, uuid4, uuid5
 
 import click
 import mmh3
-from fath_cuan.ecosystems import _OSV_ECOSYSTEM, coordinate_from_purl
+from fath_cuan.ecosystems import (
+    _OSV_ECOSYSTEM,
+    coordinate_from_purl,
+    maven_base_version,
+    module_upstream_version,
+    parse_purl,
+)
 from fath_cuan.index_builder import migrate_document
-from fath_cuan.workflow import process_osv, process_vex, resolve_module_vulns
+from fath_cuan.workflow import (
+    SBOM_UPSTREAM_APPLIED,
+    SBOM_UPSTREAM_EXPLICIT_KEPT,
+    primary_coordinate,
+    process_osv,
+    process_vex,
+    resolve_module_vulns,
+    with_sbom_upstream_version,
+)
 
 from slan_cuan import oci
 from slan_cuan.models import (
@@ -454,6 +468,124 @@ def _load_upstream_sbom(
     return None, None
 
 
+def _stated_upstream(index_data: dict) -> str | None:
+    """Return the upstream version the index states, if any."""
+    if _is_build_index(index_data):
+        return (index_data.get("version") or {}).get("upstream") or None
+    return (
+        index_data.get("upstreamVersion")
+        or index_data.get("upstream_version")
+        or None
+    )
+
+
+def _apply_pnc_upstream_version(
+    index_data: dict, upstream_sboms_dir: Path
+) -> dict:
+    """Take the Maven upstream base from the primary's PNC SBOM (LWLP-5842).
+
+    PME/GME build ``20.0`` as ``20.0.0.rhlw-00001`` and ``32.1.2-jre`` as
+    ``32.1.2.jre-rhlw-00001``, so the version without its ``rhlw`` suffix is
+    the OSGi form, not the version Maven Central publishes. PNC records the
+    exact version in the SBOM's ``pedigree.ancestors``; fath-cuan puts it in
+    the index (``upstreamVersion`` / ``version.upstream``), which the OSV
+    advisories, the enriched SBOMs and the VEX all read. It applies to the
+    modules released at the primary's version; a module with a version of its
+    own keeps a base derived from that version.
+
+    The index is returned unchanged, with a log line saying why, when there is
+    no PNC SBOM, the SBOM can't be read or names no usable ancestor, or the
+    index sets an upstream version of its own (a deliberate correction wins).
+    A malformed index is left to the steps that follow, which report it.
+
+    Raises:
+        click.ClickException: The primary GAV has path-traversal characters
+            (checked before any output is written).
+
+    """
+    if not upstream_sboms_dir.is_dir():
+        return index_data
+    try:
+        primary = primary_coordinate(index_data)
+    except (ValueError, TypeError, KeyError):
+        return index_data
+    if primary.ecosystem != "maven":
+        return index_data
+    group_id, artifact_id = primary.name.split(":", 1)
+    version = primary.version
+    for label, value in (
+        ("group_id", group_id),
+        ("artifact_id", artifact_id),
+        ("version", version),
+    ):
+        if "/" in value or "\\" in value or ".." in value:
+            raise click.ClickException(
+                f"{label} contains unsafe characters: {value!r}"
+            )
+
+    stated = _stated_upstream(index_data)
+    if stated and stated != maven_base_version(version):
+        fallback = f"upstream base {primary.base_version} (set in the index)"
+    else:
+        fallback = (
+            f"upstream base {primary.base_version} "
+            f"(the version without its suffix)"
+        )
+    gav = f"{primary.name}:{version}"
+
+    sbom, path = _load_upstream_sbom(
+        upstream_sboms_dir, group_id, artifact_id, version
+    )
+    if path is None:
+        gav_dir = (
+            upstream_sboms_dir
+            / group_id.replace(".", "/")
+            / artifact_id
+            / version
+        )
+        unreadable = [
+            f"{artifact_id}-{version}{suffix}"
+            for suffix in (".bom.json", ".cyclonedx.json")
+            if (gav_dir / f"{artifact_id}-{version}{suffix}").exists()
+        ]
+        if unreadable:
+            click.echo(
+                f"WARNING: PNC SBOM {unreadable[0]} for {gav} could not be "
+                f"read; {fallback}.",
+                err=True,
+            )
+        else:
+            click.echo(f"No PNC SBOM for {gav}; {fallback}.")
+        return index_data
+    if not isinstance(sbom, dict):
+        click.echo(
+            f"WARNING: PNC SBOM {path.name} is not a JSON object; {fallback}.",
+            err=True,
+        )
+        return index_data
+
+    result = with_sbom_upstream_version(index_data, sbom)
+    if result.status == SBOM_UPSTREAM_APPLIED:
+        click.echo(
+            f"Upstream base {result.pedigree_base} from the PNC SBOM pedigree "
+            f"({path.name})."
+        )
+        return result.index_data
+    if result.status == SBOM_UPSTREAM_EXPLICIT_KEPT:
+        click.echo(
+            f"WARNING: keeping the upstream version {stated} set in the index; "
+            f"PNC SBOM {path.name} names {result.pedigree_base}.",
+            err=True,
+        )
+    else:
+        click.echo(
+            f"WARNING: PNC SBOM {path.name} has no usable pedigree ancestor; "
+            f"{fallback}.",
+            err=True,
+        )
+    return index_data
+
+
 def _enrich_sbom(
     upstream_sbom: dict | None,
     group_id: str,
@@ -581,6 +713,14 @@ def _generate_sboms_from_index(
 
     version_info = index_data.get("version", {})
     upstream_version = version_info.get("upstream", "")
+    # The build's upstream version belongs to the primary; a module with a
+    # version of its own keeps the base derived from that version.
+    primary_version = version_info.get("full") or ""
+    if not primary_version and index_data.get("primaryPurl"):
+        try:
+            primary_version = parse_purl(index_data["primaryPurl"])[2]
+        except ValueError:
+            primary_version = ""
 
     from packageurl import PackageURL
 
@@ -589,7 +729,9 @@ def _generate_sboms_from_index(
             coord = coordinate_from_purl(
                 purl,
                 ecosystem=ecosystem,
-                upstream_version=upstream_version,
+                upstream_version=module_upstream_version(
+                    parse_purl(purl)[2], primary_version, upstream_version
+                ),
             )
         except ValueError:
             click.echo(f"Skipping unparseable purl {purl}")
@@ -1023,6 +1165,13 @@ def generate_security_metadata(
     if advisory_id:
         index_data["advisory_id"] = advisory_id
 
+    # The upstream base comes from the PNC SBOM pedigree, before anything
+    # names it (LWLP-5842). Upstream SBOMs are captured by the extract task
+    # into workdir/upstream-sboms/. This directory may not exist
+    # (non-maven, or a deliverable without PNC SBOMs).
+    upstream_sboms_dir = workdir / EXTRACT_UPSTREAM_SBOMS_DIRNAME
+    index_data = _apply_pnc_upstream_version(index_data, upstream_sboms_dir)
+
     # Place every vulnerability on the module(s) that fix it, once, and use
     # that placement for the OSV advisories, the enriched SBOMs and the VEX:
     # one advisory, one SBOM and one VEX per module that has a fix
@@ -1076,10 +1225,6 @@ def generate_security_metadata(
         ts_now = _normalize_build_timestamp(build_index.get("created"))
         fixed_index = _fixed_modules_index(build_index, module_vulns)
 
-        # Upstream SBOMs are captured by the extract task into
-        # workdir/upstream-sboms/. This directory may not exist
-        # (non-maven, or a deliverable without PNC SBOMs).
-        upstream_sboms_dir = workdir / EXTRACT_UPSTREAM_SBOMS_DIRNAME
         sbom_serial_numbers = _generate_sboms_from_index(
             fixed_index,
             output_dir,
