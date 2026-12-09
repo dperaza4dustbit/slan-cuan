@@ -1,0 +1,192 @@
+---
+apiVersion: tekton.dev/v1
+kind: Task
+metadata:
+  name: slan-cuan-python-publish
+  labels:
+    app.kubernetes.io/version: "0.1"
+  annotations:
+    tekton.dev/categories: Deploy
+    tekton.dev/displayName: "slan-cuan: Publish Python Distributions to Pulp"
+    tekton.dev/pipelines.minVersion: "0.50.0"
+    tekton.dev/platforms: "linux/amd64"
+    tekton.dev/tags: "release,python,pulp,publish"
+spec:
+  description: >-
+    Publish the filtered Python distributions (wheels and sdists) produced
+    by slan-cuan-extract-filter to a Pulp Python repository, using
+    `slan-cuan python publish`. Distributions are uploaded as orphan
+    content and associated to the repository in one modify call.
+
+    Before uploading anything, every filename is checked against the
+    repository's latest version. A filename that already exists is skipped
+    only when its sha256 matches the local file; different content under
+    the same filename fails the task before any upload, so a rebuild can
+    never leave stale content staged under a green release. Set
+    ALLOW_CONTENT_REPLACE="true" only for staging/landing repositories:
+    the stale unit is then replaced in the same repository version that
+    adds the new one. After association the repository is re-read and the
+    task fails unless it holds exactly the local bytes.
+
+    The input Trusted Artifact (the extract-filter output, with the
+    distributions under PAYLOAD_DIR and the reduced snapshot) is restored
+    under dataDir. Pulp credentials come from the PULP_AUTH_SECRET Secret
+    (TBR basic auth: keys username and password). Replaces the
+    release-service-catalog upload-py-pulp task (calunga plumbing
+    pulp-upload).
+  params:
+    - name: SNAPSHOT_PATH
+      description: >-
+        Path to the snapshot spec file (relative to dataDir), used to label
+        the published content with its source image.
+      type: string
+    - name: PAYLOAD_DIR
+      description: >-
+        Directory holding the Python distributions to publish (the
+        extract-filter PAYLOAD_DIR).
+      type: string
+      default: /var/workdir/files
+    - name: PULP_URL
+      description: Pulp instance base URL.
+      type: string
+    - name: PULP_REPOSITORY
+      description: Name of the Pulp Python repository to publish to.
+      type: string
+    - name: PULP_DOMAIN
+      description: Pulp domain for hosted content API.
+      type: string
+      default: "lightwell"
+    - name: PULP_AUTH_SECRET
+      description: >-
+        K8s Secret name containing TBR credentials (keys: username,
+        password).
+      type: string
+      default: "rhtl-pulp-credentials-secret"
+    - name: ALLOW_CONTENT_REPLACE
+      description: >-
+        When "true", replace a filename already in the repository whose
+        sha256 differs from the local file. Use only for staging/landing
+        repositories; published filenames are immutable. The default
+        "false" fails the task, uploading nothing, on a digest mismatch.
+      type: string
+      default: "false"
+    - name: UPLOAD_WORKERS
+      description: Number of concurrent upload threads.
+      type: string
+      default: "4"
+    - name: PULP_TASK_TIMEOUT
+      description: Maximum time in seconds to wait for asynchronous Pulp tasks.
+      type: string
+      default: "2700"
+    - name: dataDir
+      description: The location where data will be stored.
+      type: string
+      default: /var/workdir
+    - name: sourceDataArtifact
+      description: >-
+        Trusted Artifact URI containing the extracted and filtered payload
+        directory from slan-cuan-extract-filter.
+      type: string
+    - name: orasOptions
+      description: oras options to pass to Trusted Artifacts calls.
+      type: string
+      default: ""
+    - name: caTrustConfigMapName
+      description: The name of the ConfigMap to read CA bundle data from.
+      type: string
+      default: "trusted-ca"
+    - name: caTrustConfigMapKey
+      description: The name of the key in the ConfigMap that contains the CA bundle data.
+      type: string
+      default: "ca-bundle.crt"
+    - name: catalogGitUrl
+      description: The url to the git repo where the release-service-catalog stepactions are stored.
+      type: string
+      default: https://github.com/konflux-lightwell/release-service-catalog.git
+    - name: catalogGitRevision
+      description: The revision in the catalogGitUrl repo to be used.
+      type: string
+      default: main
+  results:
+    - name: PULP_LABELS
+      description: >-
+        JSON object with the source_image label (and build_index_digest
+        when known) attached to each Pulp content unit.
+    - name: PUBLISH_RESULT_PATH
+      description: Path of the publish-result.json written next to the payload.
+  stepTemplate:
+    volumeMounts:
+      - mountPath: /var/workdir
+        name: workdir
+      - name: trusted-ca
+        mountPath: /mnt/trusted-ca
+        readOnly: true
+    securityContext:
+      runAsUser: 1001
+  steps:
+    - name: use-trusted-artifact
+      ref:
+        resolver: git
+        params:
+          - name: url
+            value: $(params.catalogGitUrl)
+          - name: revision
+            value: $(params.catalogGitRevision)
+          - name: pathInRepo
+            value: stepactions/use-trusted-artifact/use-trusted-artifact.yaml
+      params:
+        - name: workDir
+          value: $(params.dataDir)
+        - name: sourceDataArtifact
+          value: $(params.sourceDataArtifact)
+        - name: orasOptions
+          value: $(params.orasOptions)
+        - name: caCertPath
+          value: /mnt/trusted-ca/$(params.caTrustConfigMapKey)
+    - name: run
+      image: quay.io/light-factory/slan-cuan:latest@sha256:0385d7e9cc4cce9c28325e337d99a1a634749b5fc244b338dead451f960f70ac
+      imagePullPolicy: Always
+      args:
+        - --verbose
+        - python
+        - publish
+      env:
+        - name: SLAN_CUAN_CA_CERT
+          value: /mnt/trusted-ca/$(params.caTrustConfigMapKey)
+        - name: SLAN_CUAN_PYTHON_PUBLISH_PULP_URL
+          value: $(params.PULP_URL)
+        - name: SLAN_CUAN_PYTHON_PUBLISH_PULP_PYTHON_REPOSITORY
+          value: $(params.PULP_REPOSITORY)
+        - name: SLAN_CUAN_PYTHON_PUBLISH_PULP_DOMAIN
+          value: $(params.PULP_DOMAIN)
+        - name: SLAN_CUAN_PYTHON_PUBLISH_FILES_DIR
+          value: $(params.PAYLOAD_DIR)
+        - name: SLAN_CUAN_PYTHON_PUBLISH_SNAPSHOT_PATH
+          value: $(params.dataDir)/$(params.SNAPSHOT_PATH)
+        - name: SLAN_CUAN_PYTHON_PUBLISH_PULP_AUTH_TYPE
+          value: tbr
+        - name: SLAN_CUAN_PYTHON_PUBLISH_PULP_USERNAME
+          valueFrom:
+            secretKeyRef:
+              name: $(params.PULP_AUTH_SECRET)
+              key: username
+        - name: SLAN_CUAN_PYTHON_PUBLISH_PULP_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: $(params.PULP_AUTH_SECRET)
+              key: password
+        - name: SLAN_CUAN_PYTHON_PUBLISH_ALLOW_CONTENT_REPLACE
+          value: $(params.ALLOW_CONTENT_REPLACE)
+        - name: SLAN_CUAN_PYTHON_PUBLISH_UPLOAD_WORKERS
+          value: $(params.UPLOAD_WORKERS)
+        - name: SLAN_CUAN_PYTHON_PUBLISH_PULP_TASK_TIMEOUT
+          value: $(params.PULP_TASK_TIMEOUT)
+        - name: SLAN_CUAN_TEKTON_RESULTS_DIR
+          value: /tekton/results
+  volumes:
+    - name: workdir
+      emptyDir: {}
+    - name: trusted-ca
+      configMap:
+        name: $(params.caTrustConfigMapName)
+        optional: true

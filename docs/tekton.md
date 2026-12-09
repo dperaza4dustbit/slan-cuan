@@ -99,6 +99,7 @@ Tasks reference these Kubernetes Secrets via parameters:
 | `lightwell-radas-certificates` | Opaque | sign | `nonprod.crt`, `nonprod.pem`, `nonprod.pw`, `ca-custom-bundle.crt` (RADAS certificates and key password) |
 | `trustify-sso` | Opaque | register | `client-id`, `client-secret` |
 | `pulp-tbr-auth` | Opaque | publish | `username`, `password` |
+| `rhtl-pulp-credentials-secret` | Opaque | python publish | `username`, `password` (TBR basic auth; name set by `PULP_AUTH_SECRET`) |
 | `pulp-entitlement-cert` | kubernetes.io/tls | publish | `tls.crt`, `tls.key` |
 | Custom CA cert | Opaque | register, publish | `ca.crt` (optional) |
 
@@ -196,6 +197,33 @@ parameter. See [Direct Signing](sign.md#direct-signing).
 - `ARTIFACTS_UPLOADED` -- Count of successfully uploaded artifacts
 - `ARTIFACTS_SKIPPED` -- Count of skipped artifacts (already published)
 - `PUBLISHED_ARTIFACT_OUTPUTS` -- JSON object with `uri` and `digest` keys for Tekton Chains SLSA provenance
+
+### Python Publish
+
+Task: `slan-cuan-python-publish` (`tekton/tasks/python/slan-cuan-python-publish.yaml`),
+run as `slan-cuan python publish` on the `slan-cuan-extract-filter` output.
+
+| Task Parameter | Environment Variable | CLI Flag |
+|----------------|---------------------|----------|
+| `PULP_URL` | `SLAN_CUAN_PYTHON_PUBLISH_PULP_URL` | `--pulp-url` |
+| `PULP_REPOSITORY` | `SLAN_CUAN_PYTHON_PUBLISH_PULP_PYTHON_REPOSITORY` | `--pulp-python-repository` |
+| `PULP_DOMAIN` | `SLAN_CUAN_PYTHON_PUBLISH_PULP_DOMAIN` | `--pulp-domain` |
+| `PAYLOAD_DIR` | `SLAN_CUAN_PYTHON_PUBLISH_FILES_DIR` | `--files-dir` |
+| `SNAPSHOT_PATH` | `SLAN_CUAN_PYTHON_PUBLISH_SNAPSHOT_PATH` | `--snapshot-path` |
+| `PULP_AUTH_SECRET` (`username`/`password` keys) | `SLAN_CUAN_PYTHON_PUBLISH_PULP_USERNAME` / `_PULP_PASSWORD` | `--pulp-username` / `--pulp-password` |
+| `ALLOW_CONTENT_REPLACE` | `SLAN_CUAN_PYTHON_PUBLISH_ALLOW_CONTENT_REPLACE` | `--allow-content-replace` |
+| `UPLOAD_WORKERS` | `SLAN_CUAN_PYTHON_PUBLISH_UPLOAD_WORKERS` | `--upload-workers` |
+| `PULP_TASK_TIMEOUT` | `SLAN_CUAN_PYTHON_PUBLISH_PULP_TASK_TIMEOUT` | `--pulp-task-timeout` |
+
+Only TBR auth is wired (the `hosted-pulp` CLI wrapper does not support cert
+auth or `--insecure`). The CA bundle comes from the `trusted-ca` ConfigMap via
+the global `SLAN_CUAN_CA_CERT`. `ALLOW_CONTENT_REPLACE` defaults to `false`;
+see [Python Publish: Existing Content](publish.md#python-publish-existing-content)
+for when a same-filename, different-content file fails or is replaced.
+
+**Results:**
+- `PULP_LABELS` -- JSON object with the labels attached to each content unit
+- `PUBLISH_RESULT_PATH` -- Path of the `publish-result.json` written next to the payload
 
 ## Pipeline Topology
 
