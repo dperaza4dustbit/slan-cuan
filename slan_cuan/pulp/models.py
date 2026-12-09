@@ -66,6 +66,23 @@ class NpmContentUnit:
 
 
 @dataclass(frozen=True)
+class PythonRepositoryState:
+    """A Python repository's href and its latest repository version."""
+
+    pulp_href: str
+    latest_version_href: str
+
+
+@dataclass(frozen=True)
+class PythonContentRow:
+    """A Python package content unit found by filename in a repo version."""
+
+    pulp_href: str
+    filename: str
+    sha256: str
+
+
+@dataclass(frozen=True)
 class ModifyResult:
     """Result of a repository modify operation."""
 

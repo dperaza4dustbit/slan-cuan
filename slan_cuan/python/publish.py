@@ -5,6 +5,14 @@ as orphan content, then associates them to the Python repository in one
 ``python repository modify --wait``. Mirrors ``java/publish.py`` UX but
 is CLI-backed via ``slan_cuan.pulp.cli`` (``PULP_BIN``).
 
+Before uploading anything, every filename is checked against the target
+repository's latest version. A filename already present is skipped only
+when its sha256 matches the local file; different bytes under the same
+filename fail the publish before any upload (``--allow-content-replace``
+swaps the stale unit out atomically in the association step instead).
+After association the repository is re-read and must hold exactly the
+local bytes, so a green publish never leaves stale content staged.
+
 Discovery uses ``slan_cuan.python.pypi.is_distribution_filename`` so
 sidecars (``.asc``, ``.sha256`` etc.) are never separate content units.
 ``chains-provenance/`` and ``PULP_MANIFEST`` are skipped. Attestations
@@ -23,8 +31,9 @@ from pathlib import Path
 import click
 
 from slan_cuan.models import PUBLISH_RESULT_FILENAME, GlobalContext, PublishResult
+from slan_cuan.pulp.clients.python import PulpPythonClient
 from slan_cuan.pulp.exceptions import PulpError
-from slan_cuan.pulp.models import PulpConfig
+from slan_cuan.pulp.models import PulpConfig, PythonRepositoryState
 from slan_cuan.python.pypi import (
     is_distribution_filename,
 )
@@ -43,6 +52,11 @@ class PythonArtifact:
     file_path: Path
     sha256: str
     is_distribution: bool
+
+    @property
+    def filename(self) -> str:
+        """Pulp identifies a Python distribution by its basename."""
+        return self.file_path.name
 
 
 @dataclass(frozen=True)
@@ -135,6 +149,7 @@ def _print_dry_run(
     artifacts: tuple[PythonArtifact, ...],
     upload_workers: int,
     pulp_labels: dict[str, str],
+    allow_content_replace: bool = False,
 ) -> None:
     """Echo what a dry-run would do."""
     click.echo(f"Distribution: {pulp_python_repository}")
@@ -145,6 +160,14 @@ def _print_dry_run(
     click.echo(f"Upload workers: {upload_workers}")
     for a in artifacts:
         click.echo(f"  {a.relative_path}")
+    click.echo(
+        "Existing filenames: skipped when sha256 matches; "
+        + (
+            "replaced when sha256 differs (--allow-content-replace)"
+            if allow_content_replace
+            else "publish fails when sha256 differs"
+        )
+    )
     click.echo(
         f"\ndry-run: would upload {len(artifacts)} artifact(s) to {pulp_url}"
     )
@@ -168,6 +191,110 @@ def _print_dry_run(
             )
 
 
+@dataclass(frozen=True)
+class _PublishPlan:
+    """Outcome of checking local artifacts against the repository."""
+
+    to_upload: tuple[PythonArtifact, ...]
+    identical: tuple[PythonArtifact, ...]
+    stale_hrefs: tuple[str, ...]
+    replaced: tuple[str, ...]
+
+
+def _plan_against_repository(
+    client: PulpPythonClient,
+    repo: PythonRepositoryState,
+    artifacts: list[PythonArtifact],
+    *,
+    allow_content_replace: bool,
+) -> _PublishPlan:
+    """Decide, per filename, whether to skip, upload, or replace.
+
+    Runs before any upload so a conflict never leaves a partial publish.
+
+    Raises:
+        click.ClickException: Two local files share a filename with
+            different content, or a filename exists in the repository with
+            different content and ``allow_content_replace`` is not set.
+
+    """
+    seen: dict[str, str] = {}
+    for artifact in artifacts:
+        previous = seen.setdefault(artifact.filename, artifact.sha256)
+        if previous != artifact.sha256:
+            raise click.ClickException(
+                f"{artifact.filename} appears more than once in the files "
+                "directory with different content; refusing to publish"
+            )
+
+    to_upload: list[PythonArtifact] = []
+    identical: list[PythonArtifact] = []
+    stale: list[str] = []
+    replaced: list[str] = []
+    conflicts: list[str] = []
+    done: set[str] = set()
+    for artifact in artifacts:
+        if artifact.filename in done:
+            continue
+        done.add(artifact.filename)
+        existing = client.find_by_filename(
+            artifact.filename, repo.latest_version_href
+        )
+        if not existing:
+            to_upload.append(artifact)
+            continue
+        if any(row.sha256 == artifact.sha256 for row in existing):
+            click.echo(
+                f"Skipping {artifact.filename} - identical content already "
+                f"in Pulp (sha256 {artifact.sha256})"
+            )
+            identical.append(artifact)
+            continue
+        remote = ", ".join(row.sha256 for row in existing)
+        click.echo(
+            f"ERROR: {artifact.filename} already exists in Pulp with "
+            f"DIFFERENT content\n  Local sha256:  {artifact.sha256}\n"
+            f"  Remote sha256: {remote}"
+        )
+        if not allow_content_replace:
+            conflicts.append(artifact.filename)
+            continue
+        stale.extend(row.pulp_href for row in existing)
+        replaced.append(artifact.filename)
+        to_upload.append(artifact)
+
+    if conflicts:
+        raise click.ClickException(
+            f"{len(conflicts)} file(s) already exist in Pulp with different "
+            f"content and --allow-content-replace is not set: "
+            f"{', '.join(conflicts)}. Nothing was uploaded."
+        )
+    return _PublishPlan(
+        tuple(to_upload), tuple(identical), tuple(stale), tuple(replaced)
+    )
+
+
+def _verify_published(
+    client: PulpPythonClient,
+    pulp_python_repository: str,
+    artifacts: tuple[PythonArtifact, ...],
+) -> None:
+    """Fail unless the repository now holds exactly the local bytes."""
+    repo = client.get_repository(pulp_python_repository)
+    bad: list[str] = []
+    for artifact in artifacts:
+        rows = client.find_by_filename(
+            artifact.filename, repo.latest_version_href
+        )
+        if len(rows) != 1 or rows[0].sha256 != artifact.sha256:
+            bad.append(artifact.filename)
+    if bad:
+        raise click.ClickException(
+            "After publishing, Pulp does not hold the local content for: "
+            f"{', '.join(bad)}"
+        )
+
+
 def _upload_to_pulp_via_cli(
     ctx: GlobalContext,
     config: PulpConfig,
@@ -177,13 +304,16 @@ def _upload_to_pulp_via_cli(
     pulp_labels: dict[str, str],
     upload_workers: int,
     allow_empty: bool = False,
+    allow_content_replace: bool = False,
 ) -> tuple[PublishResult, int, int]:
-    """Upload orphans and associate via ``hosted-pulp`` CLI."""
-    from slan_cuan.pulp.cli import modify_python_repository, upload_python_content
+    """Upload orphans and associate via ``hosted-pulp`` CLI.
 
+    Existing repository content is checked first: identical filenames are
+    skipped, different content fails (or is replaced with
+    ``allow_content_replace``), and the result is verified afterwards.
+    """
     uploaded = 0
     skipped = 0
-    content_hrefs: list[str] = []
 
     # Filter out missing files early (warn+skip, like java)
     uploadable: list[PythonArtifact] = []
@@ -213,6 +343,66 @@ def _upload_to_pulp_via_cli(
             pulp_labels=pulp_labels,
         )
         return publish_result, uploaded, skipped
+
+    with PulpPythonClient(config, pulp_python_repository) as client:
+        repo = client.get_repository(pulp_python_repository)
+        plan = _plan_against_repository(
+            client,
+            repo,
+            uploadable,
+            allow_content_replace=allow_content_replace,
+        )
+        return _publish_planned(
+            ctx,
+            config,
+            client,
+            repo,
+            plan,
+            pulp_url,
+            pulp_python_repository,
+            pulp_labels,
+            upload_workers,
+            skipped,
+        )
+
+
+def _publish_planned(
+    ctx: GlobalContext,
+    config: PulpConfig,
+    client: PulpPythonClient,
+    repo: PythonRepositoryState,
+    plan: _PublishPlan,
+    pulp_url: str,
+    pulp_python_repository: str,
+    pulp_labels: dict[str, str],
+    upload_workers: int,
+    skipped: int,
+) -> tuple[PublishResult, int, int]:
+    """Upload and associate the planned artifacts, then verify the result."""
+    from slan_cuan.pulp.cli import modify_python_repository, upload_python_content
+
+    uploaded = 0
+    content_hrefs: list[str] = []
+    skipped += len(plan.identical)
+    uploadable = list(plan.to_upload)
+
+    if not uploadable:
+        # Everything already published with identical content.
+        return (
+            PublishResult(
+                pulp_url=pulp_url,
+                distribution=pulp_python_repository,
+                artifacts_uploaded=0,
+                artifacts_skipped=skipped,
+                coordinates=(),
+                published_at=datetime.now(timezone.utc).isoformat(),
+                repository_version=None,
+                content_unit_hrefs=(),
+                pulp_labels=pulp_labels,
+            ),
+            0,
+            skipped,
+        )
 
     # Upload orphans — optionally parallel
     def _upload_one(artifact: PythonArtifact) -> str:
@@ -256,7 +446,20 @@ def _upload_to_pulp_via_cli(
         )
 
     repository_version = None
-    if content_hrefs:
+    if content_hrefs and plan.stale_hrefs:
+        # One modify call adds the new units and removes the stale ones, so
+        # the repository never has two units (or none) for a filename.
+        click.echo(
+            f"Replacing {len(plan.stale_hrefs)} stale content unit(s): "
+            f"{', '.join(plan.replaced)}"
+        )
+        modified = client.modify_repository(
+            repo.pulp_href,
+            content_hrefs,
+            remove_content_unit_hrefs=list(plan.stale_hrefs),
+        )
+        repository_version = modified.repository_version
+    elif content_hrefs:
         click.echo(f"Adding {len(content_hrefs)} content unit(s) to repository")
         modify_result = modify_python_repository(
             pulp_python_repository,
@@ -273,6 +476,8 @@ def _upload_to_pulp_via_cli(
                 repository_version = str(repository_version)
             if ctx.verbose and repository_version:
                 click.echo(f"  -> repository version: {repository_version}")
+
+    _verify_published(client, pulp_python_repository, plan.to_upload)
 
     publish_result = PublishResult(
         pulp_url=pulp_url,
@@ -389,6 +594,18 @@ def _upload_to_pulp_via_cli(
     default=False,
     help="Allow publishing with zero artifacts.",
 )
+@click.option(
+    "--allow-content-replace",
+    is_flag=True,
+    default=False,
+    envvar="SLAN_CUAN_PYTHON_PUBLISH_ALLOW_CONTENT_REPLACE",
+    help=(
+        "Replace a filename already in the repository when its sha256 "
+        "differs from the local file (the stale unit is removed in the "
+        "same repository version that adds the new one). Use only for "
+        "staging/landing repositories. Default: fail, uploading nothing."
+    ),
+)
 @click.pass_obj
 def publish(
     ctx: GlobalContext,
@@ -406,6 +623,7 @@ def publish(
     upload_workers: int,
     pulp_task_timeout: float,
     allow_empty: bool,
+    allow_content_replace: bool,
 ) -> None:
     """Publish Python distributions to Pulp via hosted-pulp CLI."""
     if ctx.verbose:
@@ -458,6 +676,7 @@ def publish(
             artifacts=build.artifacts,
             upload_workers=upload_workers,
             pulp_labels=pulp_labels,
+            allow_content_replace=allow_content_replace,
         )
         return
 
@@ -470,6 +689,7 @@ def publish(
         pulp_labels,
         upload_workers,
         allow_empty=allow_empty,
+        allow_content_replace=allow_content_replace,
     )
 
     # Persist result

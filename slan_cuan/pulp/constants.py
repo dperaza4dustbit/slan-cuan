@@ -45,6 +45,14 @@ NPM_CONTENT_API_PATH_TEMPLATE: str = (
 )
 NPM_VERSIONS_API_PATH_TEMPLATE: str = "{repository_href}versions/"
 
+# Pulp Python plugin API URL path templates
+PYTHON_REPO_API_PATH_TEMPLATE: str = (
+    "/api/pulp/{domain}/api/v3/repositories/python/python/"
+)
+PYTHON_CONTENT_API_PATH_TEMPLATE: str = (
+    "/api/pulp/{domain}/api/v3/content/python/packages/"
+)
+
 # Task polling configuration
 TASK_POLL_INITIAL_INTERVAL_SECONDS = 2.0
 TASK_POLL_MAX_INTERVAL_SECONDS = 30.0

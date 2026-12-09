@@ -339,6 +339,25 @@ These process-wide settings apply to every subcommand that talks to Pulp, so the
 
 With `--dry-run`, loads the extract result and discovers artifacts but does not upload. Displays the authentication type, distribution name, Pulp URL, artifact count, coordinate count, and each artifact path that would be uploaded. When GitHub OSV publication is configured, it also reports the repository, branch, and number of records that would be pushed.
 
+## Python Publish: Existing Content
+
+`slan-cuan python publish` checks every distribution filename against the
+target repository's latest version before uploading anything:
+
+- Same filename, **same sha256**: skipped (idempotent re-publication).
+- Same filename, **different sha256**: the publish fails before any upload,
+  listing both digests, because a rebuild must never leave stale content
+  staged under a green run.
+- `--allow-content-replace` (`SLAN_CUAN_PYTHON_PUBLISH_ALLOW_CONTENT_REPLACE`)
+  replaces the stale unit instead: the new unit is added and the old one
+  removed in a single repository version. Use it only for staging/landing
+  repositories; published filenames are immutable. Older repository
+  versions keep referencing the replaced unit.
+
+After association the repository is re-read, and the publish fails unless
+exactly one unit per filename exists with the local sha256. Two local files
+with the same basename but different content are rejected up front.
+
 ## Tekton Task
 
 The corresponding Tekton Task is `slan-cuan-publish`, defined at `tekton/tasks/slan-cuan-publish.yaml`.
