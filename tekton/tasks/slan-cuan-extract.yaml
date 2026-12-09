@@ -90,7 +90,7 @@ spec:
     #     value: /etc/pki/tls/cert.pem
   steps:
     - name: run
-      image: quay.io/light-factory/slan-cuan:latest@sha256:5ed8b88b1e4747aec89679a02efa3192b51bb305d93e53268ff2344effc2ac54
+      image: quay.io/light-factory/slan-cuan:latest@sha256:ef79f2b07ff9852e09f4cb02eaff557029bad63d2e652822d06b22c35823bf7d
       imagePullPolicy: Always
       args:
         - extract
