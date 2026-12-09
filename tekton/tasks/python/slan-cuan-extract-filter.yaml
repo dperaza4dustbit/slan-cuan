@@ -140,7 +140,7 @@ spec:
     - name: run
       # Re-pin to an immutable @sha256: digest once the slan-cuan release
       # containing python extract-filter ships.
-      image: quay.io/light-factory/slan-cuan:latest@sha256:d1eb89a65fc66bbd64e34985235f20c99b907f4e283f890bb798f5440c00ab14
+      image: quay.io/light-factory/slan-cuan:latest@sha256:0385d7e9cc4cce9c28325e337d99a1a634749b5fc244b338dead451f960f70ac
       imagePullPolicy: Always
       args:
         - python
