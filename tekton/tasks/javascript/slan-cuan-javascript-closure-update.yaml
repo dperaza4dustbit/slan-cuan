@@ -204,7 +204,7 @@ spec:
         - name: caCertPath
           value: /mnt/trusted-ca/$(params.caTrustConfigMapKey)
     - name: closure-update
-      image: quay.io/light-factory/slan-cuan@sha256:5ed8b88b1e4747aec89679a02efa3192b51bb305d93e53268ff2344effc2ac54
+      image: quay.io/light-factory/slan-cuan@sha256:ef79f2b07ff9852e09f4cb02eaff557029bad63d2e652822d06b22c35823bf7d
       imagePullPolicy: Always
       env:
         - name: SLAN_CUAN_JAVASCRIPT_CLOSURE_UPDATE_PULP_URL
