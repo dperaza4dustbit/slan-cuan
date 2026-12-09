@@ -35,6 +35,7 @@ import click
 from slan_cuan.http import parse_custom_headers
 from slan_cuan.javascript import closure_model, closure_oci, closure_pulp
 from slan_cuan.javascript.pulp_labels import get_label
+from slan_cuan.javascript.sbom import snapshot_auth_file
 from slan_cuan.javascript.semver import max_satisfying
 from slan_cuan.models import GlobalContext
 from slan_cuan.pulp.clients.npm import PulpNpmClient
@@ -253,6 +254,21 @@ def _oci_options(f: Callable) -> Callable:
     return f
 
 
+def _closure_registry_auth_file(
+    compliance_image_prefix: str, closure_index_image: str = ""
+) -> Path | None:
+    """Snapshot ``select-oci-auth`` for the closure index ref (batch parity).
+
+    Matches ``npm-release-closure-update``: resolve credentials against the
+    index image (or the derived index ref from the compliance prefix) once,
+    then pass the resulting ``--registry-config`` file into every oras call.
+    """
+    auth_ref = closure_oci.closure_index_image_ref(
+        compliance_image_prefix, closure_index_image
+    )
+    return snapshot_auth_file(auth_ref)
+
+
 def tl_level_for_key(
     client: PulpNpmClient,
     name: str,
@@ -260,6 +276,7 @@ def tl_level_for_key(
     repo: dict[str, object],
     *,
     compliance_image_prefix: str,
+    auth_file: Path | None = None,
 ) -> str | None:
     """Return the sticky compliance level Pulp/OCI currently hold for a key.
 
@@ -280,7 +297,11 @@ def tl_level_for_key(
     if level:
         return str(level)
     doc, _ = closure_oci.pull_compliance_doc(
-        name, version, compliance_image_prefix, content.get("pulp_href") or ""
+        name,
+        version,
+        compliance_image_prefix,
+        content.get("pulp_href") or "",
+        auth_file=auth_file,
     )
     if doc:
         return doc.get("compliance_level")
@@ -345,6 +366,7 @@ def promote_parent(
     *,
     compliance_image_prefix: str,
     registry_url: str,
+    auth_file: Path | None = None,
 ) -> None:
     """Refresh one waiter's compliance doc for a blocker's landed level.
 
@@ -358,7 +380,7 @@ def promote_parent(
         return
     name, version = closure_model.parse_node_key(parent_key)
     doc, _ = closure_oci.pull_compliance_doc(
-        name, version, compliance_image_prefix
+        name, version, compliance_image_prefix, auth_file=auth_file
     )
     if not doc:
         click.echo(
@@ -373,6 +395,7 @@ def promote_parent(
         repo,
         compliance_image_prefix=compliance_image_prefix,
         registry_url=registry_url,
+        auth_file=auth_file,
     )
     refreshed[parent_key] = digest
     click.echo(
@@ -394,6 +417,7 @@ def drain_blocker_parents(
     *,
     compliance_image_prefix: str,
     registry_url: str,
+    auth_file: Path | None = None,
 ) -> list[str]:
     """Refresh every waiter compliance doc for a blocker's landed level.
 
@@ -425,6 +449,7 @@ def drain_blocker_parents(
             queue,
             compliance_image_prefix=compliance_image_prefix,
             registry_url=registry_url,
+            auth_file=auth_file,
         )
     seen: set[str] = set()
     while queue:
@@ -434,7 +459,7 @@ def drain_blocker_parents(
         seen.add(key)
         name, version = closure_model.parse_node_key(key)
         level_doc, _ = closure_oci.pull_compliance_doc(
-            name, version, compliance_image_prefix
+            name, version, compliance_image_prefix, auth_file=auth_file
         )
         if not level_doc:
             continue
@@ -453,6 +478,7 @@ def drain_blocker_parents(
                 queue,
                 compliance_image_prefix=compliance_image_prefix,
                 registry_url=registry_url,
+                auth_file=auth_file,
             )
     return sorted(refreshed.keys())
 
@@ -477,8 +503,8 @@ def drain_blocker_parents(
     default=None,
     help=(
         "Extra oras options. Accepted for interface parity with the "
-        "legacy ORAS_OPTIONS escape hatch; slan_cuan.oci has no "
-        "equivalent extra-flags mechanism, so this is currently unused."
+        "legacy ORAS_OPTIONS escape hatch; registry auth uses "
+        "select-oci-auth instead, so this is currently unused."
     ),
 )
 @click.pass_obj
@@ -557,58 +583,72 @@ def update(
         insecure=insecure,
     )
 
-    with PulpNpmClient(config, pulp_repository) as client:
-        repo = _resolve_repo(client, config, pulp_repository)
+    auth_file = _closure_registry_auth_file(
+        compliance_image_prefix, closure_index_image
+    )
+    try:
+        with PulpNpmClient(config, pulp_repository) as client:
+            repo = _resolve_repo(client, config, pulp_repository)
 
-        index, _ = closure_oci.pull_index(
-            compliance_image_prefix, closure_index_image
-        )
-        release_name, release_version = closure_model.parse_node_key(package_key)
-        blocker_keys = closure_model.find_index_blocker_keys_for_release(
-            index, release_name, release_version
-        )
-        if (
-            package_key in (index.get("entries") or {})
-            and package_key not in blocker_keys
-        ):
-            blocker_keys.append(package_key)
+            index, _ = closure_oci.pull_index(
+                compliance_image_prefix,
+                closure_index_image,
+                auth_file=auth_file,
+            )
+            release_name, release_version = closure_model.parse_node_key(
+                package_key
+            )
+            blocker_keys = closure_model.find_index_blocker_keys_for_release(
+                index, release_name, release_version
+            )
+            if (
+                package_key in (index.get("entries") or {})
+                and package_key not in blocker_keys
+            ):
+                blocker_keys.append(package_key)
 
-        drained: list[str] = []
-        for blocker_key in blocker_keys:
-            drained.extend(
-                drain_blocker_parents(
-                    client,
-                    repo,
-                    index,
-                    blocker_key,
-                    release_level,
-                    compliance_image_prefix=compliance_image_prefix,
-                    registry_url=registry_url,
+            drained: list[str] = []
+            for blocker_key in blocker_keys:
+                drained.extend(
+                    drain_blocker_parents(
+                        client,
+                        repo,
+                        index,
+                        blocker_key,
+                        release_level,
+                        compliance_image_prefix=compliance_image_prefix,
+                        registry_url=registry_url,
+                        auth_file=auth_file,
+                    )
                 )
+            drained = sorted(set(drained))
+
+            release_doc["compliance_revision"] = int(
+                release_doc.get("compliance_revision") or 1
             )
-        drained = sorted(set(drained))
-
-        release_doc["compliance_revision"] = int(
-            release_doc.get("compliance_revision") or 1
-        )
-        release_digest = closure_oci.cas_publish_compliance(
-            client,
-            release_doc,
-            repo,
-            compliance_image_prefix=compliance_image_prefix,
-            registry_url=registry_url,
-        )
-
-        def mutate_index(idx: dict) -> dict:
-            return closure_model.apply_index_release(
-                idx, package_key, release_doc, release_level
+            release_digest = closure_oci.cas_publish_compliance(
+                client,
+                release_doc,
+                repo,
+                compliance_image_prefix=compliance_image_prefix,
+                registry_url=registry_url,
+                auth_file=auth_file,
             )
 
-        new_index, index_digest = closure_oci.cas_push_index(
-            mutate_index,
-            compliance_image_prefix=compliance_image_prefix,
-            closure_index_image=closure_index_image,
-        )
+            def mutate_index(idx: dict) -> dict:
+                return closure_model.apply_index_release(
+                    idx, package_key, release_doc, release_level
+                )
+
+            new_index, index_digest = closure_oci.cas_push_index(
+                mutate_index,
+                compliance_image_prefix=compliance_image_prefix,
+                closure_index_image=closure_index_image,
+                auth_file=auth_file,
+            )
+    finally:
+        if auth_file is not None:
+            auth_file.unlink(missing_ok=True)
 
     click.echo(
         json.dumps(
@@ -694,51 +734,61 @@ def seed(
     docs_by_key: dict[str, dict] = {}
     pushed: dict[str, str] = {}
     count = 0
+    index_result = None
 
-    with PulpNpmClient(config, pulp_repository) as client:
-        repo = _resolve_repo(client, config, pulp_repository)
-        click.echo(
-            f"Seeding compliance OCI from npm repo {repo.get('name')!r}",
-            err=True,
-        )
-        for row in closure_pulp.list_repo_packages(client, repo):
-            key = closure_model.node_key(row["name"], row["version"])
-            existing, _ = closure_oci.pull_compliance_doc(
-                row["name"],
-                row["version"],
-                compliance_image_prefix,
-                row.get("pulp_href") or "",
+    auth_file = _closure_registry_auth_file(
+        compliance_image_prefix, closure_index_image
+    )
+    try:
+        with PulpNpmClient(config, pulp_repository) as client:
+            repo = _resolve_repo(client, config, pulp_repository)
+            click.echo(
+                f"Seeding compliance OCI from npm repo {repo.get('name')!r}",
+                err=True,
             )
-            if existing:
-                docs_by_key[key] = existing
+            for row in closure_pulp.list_repo_packages(client, repo):
+                key = closure_model.node_key(row["name"], row["version"])
+                existing, _ = closure_oci.pull_compliance_doc(
+                    row["name"],
+                    row["version"],
+                    compliance_image_prefix,
+                    row.get("pulp_href") or "",
+                    auth_file=auth_file,
+                )
+                if existing:
+                    docs_by_key[key] = existing
+                    count += 1
+                    continue
+                doc = closure_model.hydrate_seed_doc(row)
+                digest = closure_oci.publish_compliance_doc(
+                    client,
+                    doc,
+                    repo,
+                    compliance_image_prefix=compliance_image_prefix,
+                    registry_url=registry_url,
+                    auth_file=auth_file,
+                )
+                docs_by_key[key] = doc
+                if digest:
+                    pushed[key] = digest
                 count += 1
-                continue
-            doc = closure_model.hydrate_seed_doc(row)
-            digest = closure_oci.publish_compliance_doc(
-                client,
-                doc,
-                repo,
-                compliance_image_prefix=compliance_image_prefix,
-                registry_url=registry_url,
-            )
-            docs_by_key[key] = doc
-            if digest:
-                pushed[key] = digest
-            count += 1
 
-        index_result = None
-        if init_index:
-            index = closure_model.rebuild_index_from_docs(docs_by_key)
-            index, index_digest = closure_oci.publish_index(
-                index,
-                compliance_image_prefix=compliance_image_prefix,
-                closure_index_image=closure_index_image,
-                expected_revision=0,
-            )
-            index_result = {
-                "revision": index.get("revision"),
-                "digest": index_digest,
-            }
+            if init_index:
+                index = closure_model.rebuild_index_from_docs(docs_by_key)
+                index, index_digest = closure_oci.publish_index(
+                    index,
+                    compliance_image_prefix=compliance_image_prefix,
+                    closure_index_image=closure_index_image,
+                    expected_revision=0,
+                    auth_file=auth_file,
+                )
+                index_result = {
+                    "revision": index.get("revision"),
+                    "digest": index_digest,
+                }
+    finally:
+        if auth_file is not None:
+            auth_file.unlink(missing_ok=True)
 
     click.echo(
         json.dumps(
@@ -820,125 +870,141 @@ def rebalance(
     docs_by_key: dict[str, dict] = {}
     updated: list[str] = []
 
-    with PulpNpmClient(config, pulp_repository) as client:
-        repo = _resolve_repo(client, config, pulp_repository)
-        # Materialize list_repo_packages's single full-repo-content query
-        # once: it already yields every package's name + version in this
-        # repo version, which is exactly what per-dependency semver
-        # resolution below needs. Reusing it here (rather than issuing a
-        # second query) is what keeps the inner dependency-resolution loop
-        # from calling Pulp once per dependency per package.
-        repo_rows = list(closure_pulp.list_repo_packages(client, repo))
-        available_versions: dict[str, list[str]] = {}
-        for row in repo_rows:
-            dep_name = row.get("name") or ""
-            dep_version = row.get("version") or ""
-            if dep_name and dep_version:
-                available_versions.setdefault(dep_name, []).append(dep_version)
-        for row in repo_rows:
-            name, version = row["name"], row["version"]
-            key = closure_model.node_key(name, version)
-            doc, _ = closure_oci.pull_compliance_doc(
-                name, version, compliance_image_prefix, row.get("pulp_href") or ""
-            )
-            if not doc:
-                doc = closure_model.hydrate_seed_doc(row)
-            if index_only:
-                docs_by_key[key] = doc
-                continue
-            if not doc.get("direct_dependencies"):
-                docs_by_key[key] = doc
-                continue
-
-            missing: list[str] = []
-            pending: list[str] = []
-            repo_version = str(repo["latest_version_href"])
-            for dep in doc.get("direct_dependencies") or []:
-                dep_name = dep.get("name") or ""
-                dep_spec = dep.get("requested") or ""
-                if not dep_name or not dep_spec:
-                    continue
-                if closure_model.is_npm_alias_spec(dep_spec):
-                    # An alias spec's real registry identity (name +
-                    # version) is a different package than dep_name, and
-                    # the raw spec string itself contains an "@", which
-                    # would corrupt node_key/parse_node_key round-
-                    # tripping -- this short-circuit exists purely to
-                    # avoid that, by never resolving or building a node
-                    # key from the raw spec. It does NOT record the gap
-                    # itself: closure_model.enforce_alias_gaps (the same
-                    # single owner the ``update`` sidecar path already
-                    # uses) adds the permanently-unresolvable missing gap
-                    # below, once, after this loop -- re-deriving alias
-                    # dependencies directly from direct_dependencies
-                    # rather than from what this loop appends to
-                    # missing/pending.
-                    click.echo(
-                        f"Alias dependency {dep_name}@{dep_spec} cannot be "
-                        "verified; recording it as an unresolvable gap",
-                        err=True,
+    auth_file = _closure_registry_auth_file(
+        compliance_image_prefix, closure_index_image
+    )
+    try:
+        with PulpNpmClient(config, pulp_repository) as client:
+            repo = _resolve_repo(client, config, pulp_repository)
+            # Materialize list_repo_packages's single full-repo-content query
+            # once: it already yields every package's name + version in this
+            # repo version, which is exactly what per-dependency semver
+            # resolution below needs. Reusing it here (rather than issuing a
+            # second query) is what keeps the inner dependency-resolution loop
+            # from calling Pulp once per dependency per package.
+            repo_rows = list(closure_pulp.list_repo_packages(client, repo))
+            available_versions: dict[str, list[str]] = {}
+            for row in repo_rows:
+                dep_name = row.get("name") or ""
+                dep_version = row.get("version") or ""
+                if dep_name and dep_version:
+                    available_versions.setdefault(dep_name, []).append(
+                        dep_version
                     )
+            for row in repo_rows:
+                name, version = row["name"], row["version"]
+                key = closure_model.node_key(name, version)
+                doc, _ = closure_oci.pull_compliance_doc(
+                    name,
+                    version,
+                    compliance_image_prefix,
+                    row.get("pulp_href") or "",
+                    auth_file=auth_file,
+                )
+                if not doc:
+                    doc = closure_model.hydrate_seed_doc(row)
+                if index_only:
+                    docs_by_key[key] = doc
                     continue
-                resolved = find_resolved_version_for_dep(
-                    client,
-                    dep_name,
-                    dep_spec,
-                    doc,
-                    repo_version,
-                    available_versions=available_versions,
-                )
-                if not resolved:
-                    missing.append(closure_model.node_key(dep_name, dep_spec))
+                if not doc.get("direct_dependencies"):
+                    docs_by_key[key] = doc
                     continue
-                dep_key = closure_model.node_key(dep_name, resolved)
-                level = tl_level_for_key(
-                    client,
-                    dep_name,
-                    resolved,
-                    repo,
-                    compliance_image_prefix=compliance_image_prefix,
-                )
-                if level is None:
-                    missing.append(dep_key)
-                elif level != "L3":
-                    pending.append(dep_key)
 
-            new_doc = copy.deepcopy(doc)
-            new_doc["missing_gaps"] = sorted(set(missing))
-            new_doc["pending_l3_gaps"] = sorted(set(pending))
-            # Single owner of "what key represents an alias gap, and how
-            # it caps the level" for both the update (sidecar) and
-            # rebalance paths -- re-derives alias dependencies straight
-            # from direct_dependencies, independent of the loop above.
-            new_doc = closure_model.enforce_alias_gaps(new_doc)
-            new_doc["compliance_level"] = closure_model.compute_level(new_doc)
-            if (
-                new_doc["missing_gaps"] != doc.get("missing_gaps")
-                or new_doc["pending_l3_gaps"] != doc.get("pending_l3_gaps")
-                or new_doc["compliance_level"] != doc.get("compliance_level")
-            ):
-                new_doc["compliance_revision"] = (
-                    int(doc.get("compliance_revision") or 1) + 1
-                )
-                new_doc["closure_updated_at"] = time.strftime(
-                    "%Y-%m-%dT%H:%M:%SZ", time.gmtime()
-                )
-                closure_oci.publish_compliance_doc(
-                    client,
-                    new_doc,
-                    repo,
-                    compliance_image_prefix=compliance_image_prefix,
-                    registry_url=registry_url,
-                )
-                updated.append(key)
-            docs_by_key[key] = new_doc
+                missing: list[str] = []
+                pending: list[str] = []
+                repo_version = str(repo["latest_version_href"])
+                for dep in doc.get("direct_dependencies") or []:
+                    dep_name = dep.get("name") or ""
+                    dep_spec = dep.get("requested") or ""
+                    if not dep_name or not dep_spec:
+                        continue
+                    if closure_model.is_npm_alias_spec(dep_spec):
+                        # An alias spec's real registry identity (name +
+                        # version) is a different package than dep_name, and
+                        # the raw spec string itself contains an "@", which
+                        # would corrupt node_key/parse_node_key round-
+                        # tripping -- this short-circuit exists purely to
+                        # avoid that, by never resolving or building a node
+                        # key from the raw spec. It does NOT record the gap
+                        # itself: closure_model.enforce_alias_gaps (the same
+                        # single owner the ``update`` sidecar path already
+                        # uses) adds the permanently-unresolvable missing gap
+                        # below, once, after this loop -- re-deriving alias
+                        # dependencies directly from direct_dependencies
+                        # rather than from what this loop appends to
+                        # missing/pending.
+                        click.echo(
+                            f"Alias dependency {dep_name}@{dep_spec} cannot be "
+                            "verified; recording it as an unresolvable gap",
+                            err=True,
+                        )
+                        continue
+                    resolved = find_resolved_version_for_dep(
+                        client,
+                        dep_name,
+                        dep_spec,
+                        doc,
+                        repo_version,
+                        available_versions=available_versions,
+                    )
+                    if not resolved:
+                        missing.append(closure_model.node_key(dep_name, dep_spec))
+                        continue
+                    dep_key = closure_model.node_key(dep_name, resolved)
+                    level = tl_level_for_key(
+                        client,
+                        dep_name,
+                        resolved,
+                        repo,
+                        compliance_image_prefix=compliance_image_prefix,
+                        auth_file=auth_file,
+                    )
+                    if level is None:
+                        missing.append(dep_key)
+                    elif level != "L3":
+                        pending.append(dep_key)
 
-        index = closure_model.rebuild_index_from_docs(docs_by_key)
-        new_index, index_digest = closure_oci.cas_push_index(
-            lambda _idx: index,
-            compliance_image_prefix=compliance_image_prefix,
-            closure_index_image=closure_index_image,
-        )
+                new_doc = copy.deepcopy(doc)
+                new_doc["missing_gaps"] = sorted(set(missing))
+                new_doc["pending_l3_gaps"] = sorted(set(pending))
+                # Single owner of "what key represents an alias gap, and how
+                # it caps the level" for both the update (sidecar) and
+                # rebalance paths -- re-derives alias dependencies straight
+                # from direct_dependencies, independent of the loop above.
+                new_doc = closure_model.enforce_alias_gaps(new_doc)
+                new_doc["compliance_level"] = closure_model.compute_level(new_doc)
+                if (
+                    new_doc["missing_gaps"] != doc.get("missing_gaps")
+                    or new_doc["pending_l3_gaps"] != doc.get("pending_l3_gaps")
+                    or new_doc["compliance_level"] != doc.get("compliance_level")
+                ):
+                    new_doc["compliance_revision"] = (
+                        int(doc.get("compliance_revision") or 1) + 1
+                    )
+                    new_doc["closure_updated_at"] = time.strftime(
+                        "%Y-%m-%dT%H:%M:%SZ", time.gmtime()
+                    )
+                    closure_oci.publish_compliance_doc(
+                        client,
+                        new_doc,
+                        repo,
+                        compliance_image_prefix=compliance_image_prefix,
+                        registry_url=registry_url,
+                        auth_file=auth_file,
+                    )
+                    updated.append(key)
+                docs_by_key[key] = new_doc
+
+            index = closure_model.rebuild_index_from_docs(docs_by_key)
+            new_index, index_digest = closure_oci.cas_push_index(
+                lambda _idx: index,
+                compliance_image_prefix=compliance_image_prefix,
+                closure_index_image=closure_index_image,
+                auth_file=auth_file,
+            )
+    finally:
+        if auth_file is not None:
+            auth_file.unlink(missing_ok=True)
 
     click.echo(
         json.dumps(
@@ -999,9 +1065,14 @@ def show(
             "--compliance-image-prefix is required unless --compliance-path "
             "is given"
         )
-    doc, _ = closure_oci.pull_compliance_doc(
-        name, version, compliance_image_prefix
-    )
+    auth_file = _closure_registry_auth_file(compliance_image_prefix)
+    try:
+        doc, _ = closure_oci.pull_compliance_doc(
+            name, version, compliance_image_prefix, auth_file=auth_file
+        )
+    finally:
+        if auth_file is not None:
+            auth_file.unlink(missing_ok=True)
     if not doc:
         raise click.ClickException(f"No compliance OCI for {name}@{version}")
     image_ref = closure_oci.compliance_image_ref(
@@ -1036,9 +1107,18 @@ def show(
 )
 def show_index(compliance_image_prefix: str, closure_index_image: str) -> None:
     """Print the global closure index from OCI."""
-    index, digest = closure_oci.pull_index(
+    auth_file = _closure_registry_auth_file(
         compliance_image_prefix, closure_index_image
     )
+    try:
+        index, digest = closure_oci.pull_index(
+            compliance_image_prefix,
+            closure_index_image,
+            auth_file=auth_file,
+        )
+    finally:
+        if auth_file is not None:
+            auth_file.unlink(missing_ok=True)
     click.echo(
         json.dumps({"digest": digest, "index": index}, indent=2, sort_keys=True)
     )

@@ -479,12 +479,15 @@ def publish_sbom(
     cache_dir: Path | None = None,
     artifact_type: str = DEFAULT_SBOM_ARTIFACT_TYPE,
     attestation_artifact_type: str = DEFAULT_SBOM_ATTESTATION_ARTIFACT_TYPE,
+    auth_file: Path | None = None,
     verbose: bool = False,
 ) -> str:
     """Discover, sign, push, and label a CycloneDX SBOM for one package.
 
     A matching CycloneDX referrer is required (fail closed).
     ``repository_url`` is required and must match the purl qualifier exactly.
+    ``auth_file`` is the oras ``--registry-config`` used for SBOM and
+    SBOM-attestation pushes (same as package attestation publish).
 
     Returns:
         The normalized ``sha256:...`` digest of the pushed CycloneDX OCI.
@@ -547,6 +550,7 @@ def publish_sbom(
                 "dev.lightwell.npm.name": name,
                 "dev.lightwell.npm.version": version,
             },
+            auth_file=auth_file,
             verbose=verbose,
         )
         click.echo(f"  SBOM digest: {digest}")
@@ -565,6 +569,7 @@ def publish_sbom(
                 "dev.lightwell.npm.name": name,
                 "dev.lightwell.npm.version": version,
             },
+            auth_file=auth_file,
             verbose=verbose,
         )
         click.echo(f"  SBOM attestation digest: {att_digest}")

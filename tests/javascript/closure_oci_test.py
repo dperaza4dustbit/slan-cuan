@@ -424,7 +424,7 @@ class TestPullComplianceDocLegacyFallback:
     def _pull(self, by_ref, name="@babel/core", version="7.0.0"):
         calls = []
 
-        def _fake(image_ref, filename_suffix):
+        def _fake(image_ref, filename_suffix, **_kwargs):
             calls.append(image_ref)
             return by_ref.get(image_ref, (None, None))
 
@@ -546,6 +546,24 @@ class TestPushJsonArtifact:
         assert captured["kwargs"]["annotations"] == {
             "org.opencontainers.image.title": "npm-closure-artifact"
         }
+        assert captured["kwargs"]["auth_file"] is None
+
+    def test_push_json_artifact_forwards_auth_file(self, tmp_path: Path):
+        """An auth_file is passed through to oci.push as --registry-config."""
+        auth = tmp_path / "auth.json"
+        auth.write_text("{}")
+
+        with patch(
+            "slan_cuan.javascript.closure_oci.oci.push", return_value=DIGEST
+        ) as mock_push:
+            push_json_artifact(
+                PREFIX,
+                "index.json",
+                {"revision": 1},
+                artifact_type="application/vnd.npm.tl-closure-index+json",
+                auth_file=auth,
+            )
+        assert mock_push.call_args.kwargs["auth_file"] == auth
 
 
 class TestPublishComplianceDoc:

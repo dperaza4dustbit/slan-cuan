@@ -23,7 +23,7 @@ from slan_cuan.javascript.closure_model import (
     node_key,
 )
 from slan_cuan.javascript.metadata import read_package_metadata
-from slan_cuan.javascript.pulp_labels import expand_for_write
+from slan_cuan.javascript.pulp_labels import expand_for_write, get_label
 from slan_cuan.javascript.sbom import publish_sbom, snapshot_auth_file
 from slan_cuan.models import GlobalContext
 from slan_cuan.oci import OrasError
@@ -244,7 +244,9 @@ def _apply_compliance_label_sticky(
     key = node_key(name, version)
     try:
         cur_labels = closure_pulp.read_pulp_labels(client, content_href)
-        cur_level = cur_labels.get(closure_pulp.COMPLIANCE_LABEL) or ""
+        # One-prefix cutover: tl.*-only units store compliance_level under
+        # tl.*; a raw .get(lw.*) would see "" and could downgrade.
+        cur_level = get_label(cur_labels, closure_pulp.COMPLIANCE_LABEL)
         closure_pulp.raise_compliance_level_if_higher(
             client, content_href, cur_level, desired_level, key
         )
@@ -323,6 +325,7 @@ def _publish_sbom_if_configured(
     build_type: str,
     builder_id: str,
     release_time: str | None,
+    registry_auth_file: Path | None,
     verbose: bool,
 ) -> bool:
     """Publish CycloneDX SBOM when a compliance/attestation prefix is set.
@@ -357,6 +360,7 @@ def _publish_sbom_if_configured(
             release_time=release_time,
             repository_url=sbom_repository_url,
             cache_dir=sbom_cache_dir,
+            auth_file=registry_auth_file,
             verbose=verbose,
         )
     except (PulpError, OrasError, click.ClickException) as e:
@@ -484,6 +488,7 @@ def _process_one_inner(
             build_type=build_type,
             builder_id=builder_id,
             release_time=release_time,
+            registry_auth_file=registry_auth_file,
             verbose=verbose,
         ):
             return False
