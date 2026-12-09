@@ -59,6 +59,25 @@ RUN curl -L https://certs.corp.redhat.com/certs/Current-IT-Root-CAs.pem \
     && pip3.12 install --no-cache-dir --no-deps /wheels/*.whl \
     && rm -rf /wheels
 
+# hosted-pulp CLI (static binary) used by `slan-cuan python publish`.
+# Fetched through the GitLab API, as the hosted-pulp CLI docs describe: the
+# release asset links need an SSO browser session, the job artifacts API does
+# not. The release is pinned by job id and verified by sha256. To bump, take the
+# job id from the release's `hosted-pulp-linux-amd64` asset link at
+# https://gitlab.cee.redhat.com/hosted-pulp/cli/-/releases and recompute the
+# sha256 of bin/hosted-pulp-linux-amd64 from that job's artifacts.
+ARG HOSTED_PULP_VERSION=0.1.1
+ARG HOSTED_PULP_JOB_ID=57531272
+ARG HOSTED_PULP_SHA256=45d2e1c966165d5de65a325b8f46edf2060c787e37f4fdf0429a8098e12821f2
+RUN mkdir /tmp/hosted-pulp \
+    && curl -fsSL "https://gitlab.cee.redhat.com/api/v4/projects/hosted-pulp%2Fcli/jobs/${HOSTED_PULP_JOB_ID}/artifacts" \
+        -o /tmp/hosted-pulp/artifacts.zip \
+    && python3.12 -m zipfile -e /tmp/hosted-pulp/artifacts.zip /tmp/hosted-pulp/out \
+    && echo "${HOSTED_PULP_SHA256}  /tmp/hosted-pulp/out/bin/hosted-pulp-linux-amd64" | sha256sum -c - \
+    && install -m 0755 /tmp/hosted-pulp/out/bin/hosted-pulp-linux-amd64 /usr/local/bin/hosted-pulp \
+    && rm -rf /tmp/hosted-pulp \
+    && hosted-pulp version | grep -F "${HOSTED_PULP_VERSION}"
+
 # Internal-request helpers from release-service-utils (direct signing)
 COPY vendor/release-service-utils/scripts/python/helpers/ /opt/release-service-utils/helpers/
 ENV PYTHONPATH="/opt/release-service-utils/helpers"
