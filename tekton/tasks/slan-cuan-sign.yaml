@@ -155,7 +155,7 @@ spec:
     # into a staging directory. The original extracted TA is left untouched for
     # the normal (RADAS) signing flow.
     - name: run
-      image: quay.io/light-factory/slan-cuan:latest@sha256:0385d7e9cc4cce9c28325e337d99a1a634749b5fc244b338dead451f960f70ac
+      image: quay.io/light-factory/slan-cuan:latest@sha256:5ed8b88b1e4747aec89679a02efa3192b51bb305d93e53268ff2344effc2ac54
       imagePullPolicy: Always
       args:
         - --verbose
