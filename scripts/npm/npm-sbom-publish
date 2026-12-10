@@ -3,7 +3,7 @@
 #
 # The build attaches application/vnd.cyclonedx+json to the snapshot image.
 # Extract records that image in images.txt. This script discovers the referrer
-# whose metadata.component matches the package, pushes it to the compliance
+# whose components[0] identity matches the package, pushes it to the compliance
 # Quay prefix, and records where it landed.
 #
 # Trust boundary: only the Lightwell validated/remediated build pipeline may
@@ -254,6 +254,7 @@ pull_referrer() {
 }
 
 # Identity only (name / version / purl base). Returns 0 on match.
+# Subject is components[0] (PNC shape); metadata.component is not used.
 cdx_identity_matches() {
   local doc="$1"
   local size base_purl
@@ -265,9 +266,9 @@ cdx_identity_matches() {
   jq -e --arg name "${PKG_NAME}" --arg version "${PKG_VERSION}" \
     --arg base_purl "${base_purl}" '
     .bomFormat == "CycloneDX"
-    and (.metadata.component.name == $name)
-    and (.metadata.component.version == $version)
-    and ((.metadata.component.purl // "") | split("?")[0]) == $base_purl
+    and (.components[0].name == $name)
+    and (.components[0].version == $version)
+    and ((.components[0].purl // "") | split("?")[0]) == $base_purl
   ' "${doc}" >/dev/null 2>&1
 }
 
@@ -280,7 +281,7 @@ cdx_repository_url_matches() {
   repo_url="${SBOM_REPOSITORY_URL}"
   want="$(normalize_repository_url "${repo_url}")"
   got_enc="$(jq -r '
-    ((.metadata.component.purl // "") | split("?")[1] // "") as $q
+    ((.components[0].purl // "") | split("?")[1] // "") as $q
     | ($q | split("&")
       | map(split("=")
         | select(length >= 2 and .[0] == "repository_url")
