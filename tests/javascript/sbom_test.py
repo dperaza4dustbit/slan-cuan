@@ -50,13 +50,14 @@ def _cdx_doc(
             {
                 "bomFormat": "CycloneDX",
                 "specVersion": "1.7",
-                "metadata": {
-                    "component": {
+                "metadata": {},
+                "components": [
+                    {
                         "name": name,
                         "version": version,
                         "purl": purl,
                     }
-                },
+                ],
             }
         )
     )

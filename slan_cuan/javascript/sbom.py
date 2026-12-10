@@ -148,6 +148,22 @@ def purl_repository_url(purl: str) -> str | None:
     return None
 
 
+def _cdx_subject(data: object) -> dict | None:
+    """Return ``components[0]`` when it is a dict; else None.
+
+    Lightwell npm CycloneDX SBOMs put the subject in ``components[0]`` (PNC
+    shape). ``metadata.component`` is not used — repeating the subject there
+    would say the package contains itself.
+    """
+    if not isinstance(data, dict):
+        return None
+    components = data.get("components")
+    if not isinstance(components, list) or not components:
+        return None
+    component = components[0]
+    return component if isinstance(component, dict) else None
+
+
 def cdx_identity_matches(
     doc: Path, *, name: str, version: str, max_bytes: int = MAX_SBOM_BYTES
 ) -> bool:
@@ -166,11 +182,8 @@ def cdx_identity_matches(
         return False
     if data.get("bomFormat") != "CycloneDX":
         return False
-    component = data.get("metadata", {})
-    if not isinstance(component, dict):
-        return False
-    component = component.get("component", {})
-    if not isinstance(component, dict):
+    component = _cdx_subject(data)
+    if component is None:
         return False
     if component.get("name") != name or component.get("version") != version:
         return False
@@ -192,12 +205,8 @@ def cdx_repository_url_matches(doc: Path, repository_url: str) -> bool:
         data = json.loads(doc.read_text())
     except (OSError, json.JSONDecodeError):
         return False
-    component = (
-        data.get("metadata", {}).get("component", {})
-        if isinstance(data, dict)
-        else {}
-    )
-    purl = component.get("purl") or "" if isinstance(component, dict) else ""
+    component = _cdx_subject(data)
+    purl = component.get("purl") or "" if component is not None else ""
     if not isinstance(purl, str):
         return False
     got = purl_repository_url(purl)

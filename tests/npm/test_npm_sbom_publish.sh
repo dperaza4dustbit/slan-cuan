@@ -58,7 +58,8 @@ write_cdx() {
   fi
   jq -n --arg name "${name}" --arg version "${version}" --arg purl "${purl}" \
     '{bomFormat: "CycloneDX", specVersion: "1.7",
-      metadata: {component: {name: $name, version: $version, purl: $purl}}}' \
+      metadata: {},
+      components: [{name: $name, version: $version, purl: $purl}]}' \
     > "${path}"
 }
 
@@ -406,7 +407,7 @@ assert_fail "wrong discover JSON shape fails" run_publish "${work}"
 # Purl base mismatch (even when name/version match) fails — no matching SBOM.
 rm -rf "${work}/cache"
 write_cdx "${work}/cdx.json" "bluebird" "3.7.2"
-jq '.metadata.component.purl = "pkg:npm/other@9.9.9?repository_url=https%3A%2F%2Fx"' \
+jq '.components[0].purl = "pkg:npm/other@9.9.9?repository_url=https%3A%2F%2Fx"' \
   "${work}/cdx.json" > "${work}/cdx.json.tmp"
 mv "${work}/cdx.json.tmp" "${work}/cdx.json"
 write_discover_manifests "${work}/discover.json" \
@@ -424,7 +425,7 @@ fi
 rm -rf "${work}/cache"
 write_cdx "${work}/cdx.json" "bluebird" "3.7.2"
 jq --arg bad "https://evil.example/npm" \
-  '.metadata.component.purl =
+  '.components[0].purl =
     ("pkg:npm/bluebird@3.7.2?repository_url=" + ($bad|@uri))' \
   "${work}/cdx.json" > "${work}/cdx.json.tmp"
 mv "${work}/cdx.json.tmp" "${work}/cdx.json"
@@ -441,7 +442,7 @@ fi
 rm -rf "${work}/cache"
 write_cdx "${work}/cdx.json" "bluebird" "3.7.2"
 jq --arg evil "${REPO_URL}-evil" \
-  '.metadata.component.purl =
+  '.components[0].purl =
     ("pkg:npm/bluebird@3.7.2?repository_url=" + ($evil|@uri))' \
   "${work}/cdx.json" > "${work}/cdx.json.tmp"
 mv "${work}/cdx.json.tmp" "${work}/cdx.json"
@@ -467,7 +468,7 @@ jq -n --arg ref "quay.io/example/snapshot@sha256:${REF64}" \
       {reference: $ref2, digest: $digest2, artifactType: "application/vnd.cyclonedx+json"}
     ]}' > "${work}/discover.json"
 # Make the second document differ by an extra field so the file hash changes.
-jq '.metadata.component.extra = "second"' "${work}/cdx-2.json" > "${work}/cdx-2.json.tmp"
+jq '.components[0].extra = "second"' "${work}/cdx-2.json" > "${work}/cdx-2.json.tmp"
 mv "${work}/cdx-2.json.tmp" "${work}/cdx-2.json"
 assert_fail "two matching SBOMs fail" run_publish "${work}"
 
