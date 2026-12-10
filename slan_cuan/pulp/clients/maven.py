@@ -10,6 +10,7 @@ from slan_cuan.http import parse_json_dict
 from slan_cuan.pulp.clients.base import PulpClientBase
 from slan_cuan.pulp.constants import (
     CONTENT_API_PATH_TEMPLATE,
+    MAVEN_ARTIFACT_LIST_API_PATH_TEMPLATE,
     MAVEN_DISTRIBUTION_API_PATH_TEMPLATE,
     METADATA_API_PATH_TEMPLATE,
     REPO_API_PATH_TEMPLATE,
@@ -183,6 +184,68 @@ class PulpMavenClient(PulpClientBase):
                 status_code=response.status_code,
                 response_body=response.text,
             ) from e
+
+    def list_artifacts(
+        self,
+        group_id: str,
+        artifact_id: str,
+        version: str,
+        repository_version_href: str | None = None,
+    ) -> list[dict[str, object]]:
+        """List Maven artifact content units for one GAV coordinate.
+
+        The Pulp maven *upload* endpoint deduplicates content by natural
+        key (group_id, artifact_id, version, filename) across the whole
+        domain, so an upload of a file whose coordinates already exist
+        returns the *existing* content unit and silently discards the
+        new bytes. Listing existing units before uploading is therefore
+        required both to skip identical re-releases cheaply and to
+        detect digest mismatches that need the replace path.
+
+        Args:
+            group_id: Maven group ID.
+            artifact_id: Maven artifact ID.
+            version: Maven version.
+            repository_version_href: Optional repository version href to
+                scope the listing to. When None, the listing is
+                domain-wide: it also returns orphans and units held by
+                other repositories, which the upload endpoint would
+                deduplicate against.
+
+        Returns:
+            Content unit dicts (with ``pulp_href``, ``filename``, and,
+            when present, ``artifact``) for the coordinate.
+
+        Raises:
+            PulpError: If the list request fails or domain is not set.
+
+        """
+        if self._config.domain is None:
+            raise PulpError(
+                "Domain is required for content listing. Set --pulp-domain.",
+                status_code=0,
+                response_body="",
+            )
+
+        list_url = MAVEN_ARTIFACT_LIST_API_PATH_TEMPLATE.format(
+            domain=self._config.domain
+        )
+        filters: dict[str, str] = {
+            "group_id": group_id,
+            "artifact_id": artifact_id,
+            "version": version,
+        }
+        if repository_version_href is not None:
+            filters["repository_version"] = repository_version_href
+        rows = self.list_content(list_url, **filters)
+        return [
+            row
+            for row in rows
+            if row.get("filename")
+            and row.get("group_id") == group_id
+            and row.get("artifact_id") == artifact_id
+            and row.get("version") == version
+        ]
 
     def upload_metadata(
         self,

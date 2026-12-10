@@ -1758,3 +1758,454 @@ class TestOrphanCleanup:
 
         with pytest.raises(PulpError):
             client.orphan_cleanup(["/api/v3/content/maven/artifact/abc/"])
+
+
+class TestReplaceContentUnits:
+    """Tests for the shared replace_content_units() dance."""
+
+    @staticmethod
+    def _client(mock_client: Mock) -> PulpMavenClient:
+        config = PulpConfig(
+            base_url="https://pulp.example.com",
+            verify_ssl=True,
+            domain="testdomain",
+            username="testuser",
+            password="testpass",
+        )
+        wrapped = PulpMavenClient(config, "test-dist")
+        # Delegate the HTTP-speaking methods to the mock.
+        for name in (
+            "modify_repository",
+            "list_repository_versions_holding",
+            "list_all_repository_versions_holding",
+            "destroy_repository_version",
+            "orphan_cleanup",
+            "get_resource",
+        ):
+            setattr(wrapped, name, getattr(mock_client, name))
+        # No other repository in the domain holds the units unless a
+        # test says otherwise (an untouched Mock is not iterable).
+        if isinstance(
+            mock_client.list_all_repository_versions_holding.return_value, Mock
+        ):
+            mock_client.list_all_repository_versions_holding.return_value = []
+        return wrapped
+
+    def test_batched_remove_destroy_orphan_verify(self) -> None:
+        """One remove, deduped version destroys, one cleanup, 404 checks."""
+        mock = Mock()
+        repo = "/api/v3/repositories/maven/maven/abc/"
+        units = ["/c/1/", "/c/2/"]
+        destroyed: set[str] = set()
+
+        # Both units are held by the same two versions until destroyed.
+        def holding(repository_href, content_href):
+            versions = [f"{repo}versions/1/", f"{repo}versions/2/"]
+            return [v for v in versions if v not in destroyed]
+
+        def destroy(version_href):
+            destroyed.add(version_href)
+
+        mock.list_repository_versions_holding.side_effect = holding
+        mock.destroy_repository_version.side_effect = destroy
+        # After cleanup both units 404.
+        mock.get_resource.side_effect = PulpError(
+            message="not found", status_code=404, response_body=""
+        )
+
+        client = self._client(mock)
+        try:
+            client.replace_content_units(repo, units)
+        finally:
+            client.close()
+
+        # Exact operation sequence: pre-check each unit against the
+        # domain-wide holder listing, one batched remove, deduped
+        # version destroys, one cleanup, then 404 verification of both
+        # units.
+        names = [name for name, _, _ in mock.mock_calls]
+        assert names == [
+            "list_all_repository_versions_holding",
+            "list_all_repository_versions_holding",
+            "modify_repository",
+            "list_repository_versions_holding",
+            "list_repository_versions_holding",
+            "destroy_repository_version",
+            "destroy_repository_version",
+            "list_repository_versions_holding",
+            "list_repository_versions_holding",
+            "orphan_cleanup",
+            "get_resource",
+            "get_resource",
+        ]
+        remove_call = mock.modify_repository.call_args_list[0]
+        assert remove_call.args == (repo, [])
+        assert sorted(remove_call.kwargs["remove_content_unit_hrefs"]) == [
+            "/c/1/",
+            "/c/2/",
+        ]
+        # Each holding version destroyed exactly once despite being
+        # reported by both units.
+        assert sorted(destroyed) == [f"{repo}versions/1/", f"{repo}versions/2/"]
+        assert mock.destroy_repository_version.call_count == 2
+        mock.orphan_cleanup.assert_called_once_with(units)
+        # Both units verified gone, each exactly once.
+        assert [c.args[0] for c in mock.get_resource.call_args_list] == [
+            "/c/1/",
+            "/c/2/",
+        ]
+
+    def test_relists_until_no_versions_hold(self) -> None:
+        """Versions created concurrently are caught by the re-list loop."""
+        mock = Mock()
+        repo = "/api/v3/repositories/maven/maven/abc/"
+        sweeps = {"count": 0}
+
+        def holding(repository_href, content_href):
+            sweeps["count"] += 1
+            if sweeps["count"] <= 2:
+                # A "concurrent" version keeps appearing.
+                return [f"{repo}versions/{sweeps['count']}/"]
+            return []
+
+        mock.list_repository_versions_holding.side_effect = holding
+        mock.get_resource.side_effect = PulpError(
+            message="not found", status_code=404, response_body=""
+        )
+
+        client = self._client(mock)
+        try:
+            client.replace_content_units(repo, ["/c/1/"])
+        finally:
+            client.close()
+
+        assert sweeps["count"] == 3
+        assert mock.destroy_repository_version.call_count == 2
+
+    def test_single_round_succeeds_when_one_destroy_clears(self) -> None:
+        """max_destroy_rounds=1 succeeds if the single sweep clears all."""
+        mock = Mock()
+        repo = "/api/v3/repositories/maven/maven/abc/"
+        destroyed: set[str] = set()
+
+        def holding(repository_href, content_href):
+            return (
+                []
+                if f"{repo}versions/1/" in destroyed
+                else [f"{repo}versions/1/"]
+            )
+
+        def destroy(version_href):
+            destroyed.add(version_href)
+
+        mock.list_repository_versions_holding.side_effect = holding
+        mock.destroy_repository_version.side_effect = destroy
+        mock.get_resource.side_effect = PulpError(
+            message="not found", status_code=404, response_body=""
+        )
+
+        client = self._client(mock)
+        try:
+            client.replace_content_units(repo, ["/c/1/"], max_destroy_rounds=1)
+        finally:
+            client.close()
+
+        assert mock.destroy_repository_version.call_count == 1
+        mock.orphan_cleanup.assert_called_once_with(["/c/1/"])
+
+    def test_unit_surviving_cleanup_raises(self) -> None:
+        """A unit that still resolves after cleanup fails loudly."""
+        mock = Mock()
+        mock.list_repository_versions_holding.return_value = []
+        mock.get_resource.return_value = {"pulp_href": "/c/1/"}
+
+        client = self._client(mock)
+        try:
+            with pytest.raises(
+                PulpError, match="still exists after orphan cleanup"
+            ):
+                client.replace_content_units("/repo/", ["/c/1/"])
+        finally:
+            client.close()
+
+    def test_non_404_during_verification_reraises(self) -> None:
+        """Only a 404 counts as confirmed deletion; 500 re-raises."""
+        mock = Mock()
+        mock.list_repository_versions_holding.return_value = []
+        mock.get_resource.side_effect = PulpError(
+            message="server error", status_code=500, response_body=""
+        )
+
+        client = self._client(mock)
+        try:
+            with pytest.raises(PulpError, match="server error"):
+                client.replace_content_units("/repo/", ["/c/1/"])
+        finally:
+            client.close()
+
+    def test_empty_content_hrefs_is_a_no_op(self) -> None:
+        """An empty unit list returns without touching Pulp."""
+        mock = Mock()
+        client = self._client(mock)
+        try:
+            client.replace_content_units("/repo/", [])
+        finally:
+            client.close()
+        mock.modify_repository.assert_not_called()
+        mock.orphan_cleanup.assert_not_called()
+
+    def test_invalid_max_destroy_rounds_raises(self) -> None:
+        """max_destroy_rounds below 1 is rejected before any request."""
+        mock = Mock()
+        client = self._client(mock)
+        try:
+            with pytest.raises(PulpError, match="max_destroy_rounds"):
+                client.replace_content_units(
+                    "/repo/", ["/c/1/"], max_destroy_rounds=0
+                )
+        finally:
+            client.close()
+        mock.modify_repository.assert_not_called()
+
+    def test_exhausted_destroy_rounds_raise(self) -> None:
+        """A version that never goes away aborts instead of looping."""
+        mock = Mock()
+        mock.list_repository_versions_holding.return_value = ["/repo/versions/1/"]
+
+        client = self._client(mock)
+        try:
+            with pytest.raises(PulpError, match="/repo/versions/1/"):
+                client.replace_content_units(
+                    "/repo/", ["/c/1/"], max_destroy_rounds=3
+                )
+        finally:
+            client.close()
+        assert mock.destroy_repository_version.call_count == 3
+        mock.orphan_cleanup.assert_not_called()
+
+    def test_duplicate_content_hrefs_are_deduplicated(self) -> None:
+        """Duplicate input hrefs are only processed once."""
+        mock = Mock()
+        mock.list_repository_versions_holding.return_value = []
+        mock.get_resource.side_effect = PulpError(
+            message="not found", status_code=404, response_body=""
+        )
+
+        client = self._client(mock)
+        try:
+            client.replace_content_units("/repo/", ["/c/1/", "/c/1/"])
+        finally:
+            client.close()
+
+        mock.modify_repository.assert_called_once_with(
+            "/repo/", [], remove_content_unit_hrefs=["/c/1/"]
+        )
+        mock.list_repository_versions_holding.assert_called_once_with(
+            "/repo/", "/c/1/"
+        )
+        mock.orphan_cleanup.assert_called_once_with(["/c/1/"])
+        mock.get_resource.assert_called_once_with("/c/1/")
+
+    def test_replace_refuses_when_other_repository_holds_unit(self) -> None:
+        """A unit co-held by another repository is refused before mutating."""
+        mock = Mock()
+        mock.list_all_repository_versions_holding.return_value = [
+            "/api/pulp/testdomain/api/v3/repositories/maven/maven/other/"
+            "versions/2/"
+        ]
+
+        client = self._client(mock)
+        try:
+            with pytest.raises(PulpError, match="outside"):
+                client.replace_content_units("/repo/", ["/c/1/"])
+        finally:
+            client.close()
+
+        mock.modify_repository.assert_not_called()
+        mock.destroy_repository_version.assert_not_called()
+        mock.orphan_cleanup.assert_not_called()
+
+    def test_replace_ignores_target_repositories_own_versions(self) -> None:
+        """Versions under the target repository do not block the replace."""
+        mock = Mock()
+        repo = "/api/pulp/testdomain/api/v3/repositories/maven/maven/abc/"
+        # The domain-wide listing includes the target's own versions;
+        # only those of other repositories block the replace.
+        mock.list_all_repository_versions_holding.return_value = [
+            f"{repo}versions/1/",
+        ]
+        holds = {"count": 0}
+
+        def holding(repository_href, content_href):
+            holds["count"] += 1
+            return [f"{repo}versions/1/"] if holds["count"] == 1 else []
+
+        mock.list_repository_versions_holding.side_effect = holding
+        mock.get_resource.side_effect = PulpError(
+            message="not found", status_code=404, response_body=""
+        )
+
+        client = self._client(mock)
+        try:
+            client.replace_content_units(repo, ["/c/1/"])
+        finally:
+            client.close()
+
+        mock.modify_repository.assert_called_once()
+        mock.destroy_repository_version.assert_called_once_with(
+            f"{repo}versions/1/"
+        )
+
+
+class TestHoistedHelpersCustomHeaders:
+    """Verify custom_headers propagation on hoisted PulpClientBase methods."""
+
+    @staticmethod
+    def _transport_client(
+        handler,
+    ) -> PulpMavenClient:
+        config = PulpConfig(
+            base_url="https://pulp.example.com",
+            verify_ssl=True,
+            domain="testdomain",
+            username="testuser",
+            password="testpass",
+            custom_headers={"X-TASK-DIAGNOSTICS": "pyinstrument"},
+        )
+        client = PulpMavenClient(config, "test-dist")
+        client._client.close()
+        client._client = httpx.Client(
+            transport=httpx.MockTransport(handler),
+            base_url="https://pulp.example.com",
+        )
+        return client
+
+    def test_get_artifact_sha256_sends_custom_headers(self) -> None:
+        """get_artifact_sha256 forwards custom_headers."""
+        captured: dict[str, str] = {}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal captured
+            captured = dict(request.headers)
+            return httpx.Response(200, json={"sha256": "abc123"})
+
+        client = self._transport_client(handler)
+        try:
+            assert client.get_artifact_sha256("/api/v3/artifacts/1/") == "abc123"
+        finally:
+            client.close()
+        assert captured.get("x-task-diagnostics") == "pyinstrument"
+
+    def test_get_resource_sends_custom_headers(self) -> None:
+        """get_resource forwards custom_headers."""
+        captured: dict[str, str] = {}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal captured
+            captured = dict(request.headers)
+            return httpx.Response(200, json={"pulp_href": "/c/1/"})
+
+        client = self._transport_client(handler)
+        try:
+            assert client.get_resource("/c/1/") == {"pulp_href": "/c/1/"}
+        finally:
+            client.close()
+        assert captured.get("x-task-diagnostics") == "pyinstrument"
+
+    def test_destroy_repository_version_sends_custom_headers(self) -> None:
+        """destroy_repository_version forwards custom_headers."""
+        captured: dict[str, str] = {}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal captured
+            captured = dict(request.headers)
+            return httpx.Response(204)
+
+        client = self._transport_client(handler)
+        try:
+            client.destroy_repository_version("/repo/versions/1/")
+        finally:
+            client.close()
+        assert captured.get("x-task-diagnostics") == "pyinstrument"
+
+    def test_list_repository_versions_holding_sends_custom_headers(
+        self,
+    ) -> None:
+        """list_repository_versions_holding forwards custom_headers."""
+        captured: dict[str, str] = {}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal captured
+            captured = dict(request.headers)
+            return httpx.Response(
+                200, json={"results": [{"pulp_href": "/repo/versions/1/"}]}
+            )
+
+        client = self._transport_client(handler)
+        try:
+            assert client.list_repository_versions_holding("/repo/", "/c/1/") == [
+                "/repo/versions/1/"
+            ]
+        finally:
+            client.close()
+        assert captured.get("x-task-diagnostics") == "pyinstrument"
+
+    def test_list_all_repository_versions_holding_domain_content_filter(
+        self,
+    ) -> None:
+        """The domain-wide listing sends the content filter + headers."""
+        captured_url = ""
+        captured: dict[str, str] = {}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal captured_url, captured
+            captured_url = str(request.url)
+            captured = dict(request.headers)
+            return httpx.Response(
+                200,
+                json={
+                    "results": [
+                        {
+                            "pulp_href": (
+                                "/api/pulp/testdomain/api/v3/repositories/"
+                                "maven/maven/a/versions/2/"
+                            )
+                        },
+                        {
+                            "pulp_href": (
+                                "/api/pulp/testdomain/api/v3/repositories/"
+                                "maven/maven/b/versions/1/"
+                            )
+                        },
+                    ]
+                },
+            )
+
+        client = self._transport_client(handler)
+        try:
+            hrefs = client.list_all_repository_versions_holding("/c/1/")
+        finally:
+            client.close()
+
+        assert "/api/pulp/testdomain/api/v3/repository_versions/" in captured_url
+        assert "content=%2Fc%2F1%2F" in captured_url
+        assert len(hrefs) == 2
+        assert captured.get("x-task-diagnostics") == "pyinstrument"
+
+    def test_list_all_repository_versions_holding_requires_domain(
+        self,
+    ) -> None:
+        """A missing domain fails before any request."""
+        config = PulpConfig(
+            base_url="https://pulp.example.com",
+            verify_ssl=True,
+            domain=None,
+            username="testuser",
+            password="testpass",
+        )
+        client = PulpMavenClient(config, "test-dist")
+        try:
+            with pytest.raises(PulpError, match="Domain is required"):
+                client.list_all_repository_versions_holding("/c/1/")
+        finally:
+            client.close()

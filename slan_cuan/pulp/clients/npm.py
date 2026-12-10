@@ -11,7 +11,6 @@ from slan_cuan.pulp.constants import (
     FILE_CONTENT_API_PATH_TEMPLATE,
     NPM_CONTENT_API_PATH_TEMPLATE,
     NPM_REPO_API_PATH_TEMPLATE,
-    NPM_VERSIONS_API_PATH_TEMPLATE,
 )
 from slan_cuan.pulp.exceptions import PulpError
 from slan_cuan.pulp.models import NpmContentUnit
@@ -100,6 +99,26 @@ class PulpNpmClient(PulpClientBase):
                 status_code=response.status_code,
                 response_body=response.text,
             ) from e
+
+    def get_content(self, content_href: str) -> dict[str, object]:
+        """Fetch the full detail record for an npm content unit.
+
+        Compatibility wrapper around the inherited
+        :meth:`PulpClientBase.get_resource` (this method predates it and
+        is used by the javascript upload path).
+
+        Args:
+            content_href: The pulp_href of the content unit.
+
+        Returns:
+            The full parsed JSON body of the content detail response.
+
+        Raises:
+            PulpError: If the GET request fails or the response isn't a
+                JSON object.
+
+        """
+        return self.get_resource(content_href)
 
     def find_by_name_version(
         self, name: str, version: str, repository_version_href: str
@@ -200,114 +219,6 @@ class PulpNpmClient(PulpClientBase):
             repository_version=repository_version_href,
         )
         return [row for row in rows if row.get("name") == name]
-
-    def get_artifact_sha256(self, artifact_href: str) -> str:
-        """Fetch the sha256 digest of an artifact.
-
-        Args:
-            artifact_href: The pulp_href of the artifact.
-
-        Returns:
-            The artifact's sha256 hex digest.
-
-        Raises:
-            PulpError: If the GET request fails, the response isn't a
-                JSON object, or its ``sha256`` field is missing, null,
-                empty, or not a string. Raising (rather than returning a
-                sentinel) keeps a malformed response from being mistaken
-                for a digest mismatch, which with --allow-content-replace
-                would trigger the destructive replace path.
-
-        """
-        response = self._request(
-            "GET",
-            artifact_href,
-            "Artifact lookup",
-        )
-        response_data = parse_json_dict(response, "Artifact", PulpError)
-        sha256 = response_data.get("sha256")
-        if not isinstance(sha256, str) or not sha256:
-            raise PulpError(
-                f"Artifact response for {artifact_href} has no usable "
-                f"sha256 (got {sha256!r})",
-                status_code=response.status_code,
-                response_body=response.text,
-            )
-        return sha256
-
-    def get_content(self, content_href: str) -> dict[str, object]:
-        """Fetch the full detail record for an npm content unit.
-
-        Used as a fallback when a content list response omits fields
-        (e.g. ``artifact``) that the detail endpoint returns.
-
-        Args:
-            content_href: The pulp_href of the content unit.
-
-        Returns:
-            The full parsed JSON body of the content detail response.
-
-        Raises:
-            PulpError: If the GET request fails or the response isn't a
-                JSON object.
-
-        """
-        response = self._request(
-            "GET",
-            content_href,
-            "Content lookup",
-        )
-        return parse_json_dict(response, "Content", PulpError)
-
-    def destroy_repository_version(self, version_href: str) -> None:
-        """Delete a repository version, polling the task if one is returned.
-
-        Mirrors the bash script's ``destroy_repository_versions_holding``
-        per-version delete step.
-
-        Args:
-            version_href: The pulp_href of the repository version to
-                delete.
-
-        Raises:
-            PulpError: If the delete request fails or task polling fails.
-
-        """
-        response = self._request(
-            "DELETE",
-            version_href,
-            "Repository version delete",
-        )
-
-        try:
-            response_data = response.json()
-        except ValueError:
-            response_data = None
-
-        if isinstance(response_data, dict) and "task" in response_data:
-            self.poll_task(str(response_data["task"]))
-
-    def list_repository_versions_holding(
-        self, repository_href: str, content_href: str
-    ) -> list[str]:
-        """List repository version hrefs that still hold a content unit.
-
-        Args:
-            repository_href: The pulp_href of the repository.
-            content_href: The pulp_href of the content unit to search for.
-
-        Returns:
-            List of repository version pulp_href values, across all pages.
-
-        Raises:
-            PulpError: If any page request fails.
-
-        """
-        versions_url = NPM_VERSIONS_API_PATH_TEMPLATE.format(
-            repository_href=repository_href
-        )
-        rows = self.list_content(versions_url, content=content_href)
-        return [str(row["pulp_href"]) for row in rows]
 
     def upload_file_content(
         self, file_path: Path, repository_href: str, relative_path: str

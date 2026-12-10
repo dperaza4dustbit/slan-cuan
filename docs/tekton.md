@@ -192,10 +192,14 @@ parameter. See [Direct Signing](sign.md#direct-signing).
 | `PULP_CLIENT_CERT` | `SLAN_CUAN_PUBLISH_PULP_CLIENT_CERT` | `--pulp-client-cert` |
 | `PULP_CLIENT_KEY` | `SLAN_CUAN_PUBLISH_PULP_CLIENT_KEY` | `--pulp-client-key` |
 | `SKIP_ASSOCIATE` | `SLAN_CUAN_PUBLISH_SKIP_ASSOCIATE` | `--skip-associate` |
+| `CONTENT_COLLISION_POLICY` | `SLAN_CUAN_PUBLISH_CONTENT_COLLISION_POLICY` | `--content-collision-policy` |
 
 **Results:**
 - `ARTIFACTS_UPLOADED` -- Count of successfully uploaded artifacts
-- `ARTIFACTS_SKIPPED` -- Count of skipped artifacts (already published)
+- `ARTIFACTS_SKIPPED` -- Count of artifacts skipped (missing on disk)
+- `ARTIFACTS_IDENTICAL` -- Count of artifacts skipped because identical content was already in Pulp
+- `ARTIFACTS_REPLACED` -- Count of artifacts whose existing Pulp content was replaced
+- `ARTIFACTS_COLLISION_SKIPPED` -- Count of artifacts skipped because published content with different bytes won (`skip` policy)
 - `PUBLISHED_ARTIFACT_OUTPUTS` -- JSON object with `uri` and `digest` keys for Tekton Chains SLSA provenance
 
 ### Python Publish

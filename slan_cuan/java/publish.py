@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import enum
 import hashlib
 import json
 import tempfile
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from contextlib import ExitStack
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -32,6 +33,10 @@ from slan_cuan.models import (
     PublishResult,
 )
 from slan_cuan.pulp import (
+    COLLISION_POLICIES,
+    COLLISION_POLICY_ERROR,
+    COLLISION_POLICY_REPLACE,
+    COLLISION_POLICY_SKIP,
     TASK_POLL_TIMEOUT_SECONDS,
     ContentUnit,
     PulpConfig,
@@ -39,7 +44,7 @@ from slan_cuan.pulp import (
     PulpFileClient,
     PulpMavenClient,
 )
-from slan_cuan.utils import safe_json_load, write_tekton_result
+from slan_cuan.utils import compute_checksum, safe_json_load, write_tekton_result
 
 _DEFAULT_SUPPLIER = {"name": "Red Hat Lightwell"}
 _OSV_ID_PREFIX = "x_RHLW-"
@@ -858,6 +863,589 @@ def _select_github_osv_records(
     return tuple(selected)
 
 
+@dataclass(frozen=True)
+class _TriageResult:
+    """Outcome of the read-only content triage pass."""
+
+    #: Artifacts that must be uploaded (new or replaced content).
+    to_upload: list[MavenArtifact]
+    #: Content units whose digest matches and that are NOT yet in the
+    #: target repository's latest version (orphaned or held by another
+    #: repository in the domain); their hrefs must be associated.
+    associate_hrefs: list[str]
+    #: Old content unit hrefs that a batched replace must delete before
+    #: the to_upload artifacts are re-uploaded.
+    replace_hrefs: list[str]
+    identical: int = 0
+    replaced: int = 0
+    #: Files kept as-is (published bytes win) under collision policy
+    #: 'skip'; counted separately from identical skips.
+    collision_skipped: int = 0
+    #: Relative paths of the collision-skipped files; the closing
+    #: verification deliberately accepts the published bytes for these.
+    collision_skipped_paths: frozenset[str] = frozenset()
+
+
+def _existing_artifact_sha256(
+    client: PulpMavenClient,
+    existing: dict[str, object],
+    sha256_cache: dict[str, str] | None = None,
+) -> str:
+    """Return the sha256 of an existing content unit's artifact.
+
+    The list response has been observed omitting ``artifact`` (same
+    fallback as the npm path), so fetch the content detail record by
+    href when (and only when) it's missing. When *sha256_cache* is
+    given, digests are cached by artifact href (immutable in Pulp) so
+    triage and the closing verification do not re-fetch the same
+    digest.
+
+    Raises:
+        click.ClickException: If no artifact href can be resolved.
+
+    """
+    artifact_href = existing.get("artifact")
+    if not artifact_href:
+        content_href = str(existing.get("pulp_href") or "")
+        if not content_href:
+            raise click.ClickException(
+                "existing Maven content unit has no pulp_href; cannot "
+                "compare digests"
+            )
+        artifact_href = client.get_resource(content_href).get("artifact")
+    if not artifact_href:
+        raise click.ClickException(
+            f"no artifact href for existing content unit {content_href}"
+        )
+    artifact_href_str = str(artifact_href)
+    if sha256_cache is not None and artifact_href_str in sha256_cache:
+        return sha256_cache[artifact_href_str]
+    sha256 = client.get_artifact_sha256(artifact_href_str)
+    if sha256_cache is not None:
+        sha256_cache[artifact_href_str] = sha256
+    return sha256
+
+
+def _existing_unit_href(existing: dict[str, object], relative_path: str) -> str:
+    """Return the validated pulp_href of an existing content unit.
+
+    Raises:
+        click.ClickException: If the unit record has no usable href.
+
+    """
+    content_href = existing.get("pulp_href")
+    if not isinstance(content_href, str) or not content_href:
+        raise click.ClickException(
+            f"existing Maven content unit for {relative_path} has no "
+            "pulp_href; cannot compare or replace content"
+        )
+    return content_href
+
+
+def _repository_latest_version(
+    client: PulpMavenClient,
+    repository_href: str,
+    purpose: str,
+) -> str:
+    """Return the repository's latest version href.
+
+    Args:
+        client: Pulp client used for the lookup.
+        repository_href: The pulp_href of the repository.
+        purpose: What the caller needs the version for ("check existing
+            content" / "verify published content"); appears in the
+            error message.
+
+    Returns:
+        The ``latest_version_href`` of the repository.
+
+    Raises:
+        click.ClickException: If the repository has no usable
+            ``latest_version_href``.
+
+    """
+    repo = client.get_resource(repository_href)
+    latest_version = repo.get("latest_version_href")
+    if not isinstance(latest_version, str) or not latest_version:
+        raise click.ClickException(
+            f"repository {repository_href} has no latest_version_href; "
+            f"cannot {purpose}"
+        )
+    return latest_version
+
+
+class _MismatchOutcome(enum.Enum):
+    """Triage action for a non-metadata artifact with differing bytes."""
+
+    #: Differing unit exists domain-wide but no repository scope is
+    #: known (--skip-associate); collect and refuse at the end.
+    SKIP_ASSOCIATE = "skip-associate"
+    #: Differing unit is not held by the target repository; cannot be
+    #: replaced from here.
+    OUTSIDE_REPO = "outside-repo"
+    #: Policy 'replace': swap this build's content in.
+    REPLACE = "replace"
+    #: Policy 'skip': keep the published bytes (legacy).
+    SKIP = "skip"
+    #: Policy 'error' (or anything else): refuse.
+    REFUSE = "refuse"
+
+
+def _mismatch_outcome(
+    repository_href: str | None,
+    in_target_repo: bool,
+    content_collision_policy: str,
+) -> _MismatchOutcome:
+    """Map a digest mismatch to its triage action.
+
+    Args:
+        repository_href: The target repository href, or None under
+            ``--skip-associate``.
+        in_target_repo: Whether the differing unit is held by the
+            target repository's latest version.
+        content_collision_policy: The requested collision policy.
+
+    Returns:
+        The outcome to act on for this artifact.
+
+    """
+    if repository_href is None:
+        return _MismatchOutcome.SKIP_ASSOCIATE
+    if not in_target_repo:
+        return _MismatchOutcome.OUTSIDE_REPO
+    if content_collision_policy == COLLISION_POLICY_REPLACE:
+        return _MismatchOutcome.REPLACE
+    if content_collision_policy == COLLISION_POLICY_SKIP:
+        return _MismatchOutcome.SKIP
+    return _MismatchOutcome.REFUSE
+
+
+def _index_rows_by_filename(
+    rows: list[dict[str, object]],
+) -> dict[str, list[dict[str, object]]]:
+    """Group content unit rows by filename, preserving listing order.
+
+    Rows without a filename key cannot be matched by filename and are
+    skipped (the Pulp API does not guarantee the field on every row).
+    """
+    index: dict[str, list[dict[str, object]]] = {}
+    for row in rows:
+        row_filename = row.get("filename")
+        if row_filename:
+            index.setdefault(str(row_filename), []).append(row)
+    return index
+
+
+@dataclass(frozen=True)
+class _ArtifactUnits:
+    """Existing domain and target-repository units for one filename."""
+
+    domain_unit: dict[str, object] | None
+    repo_unit: dict[str, object] | None
+
+
+def _existing_units_for(
+    filename: str,
+    domain_by_filename: dict[str, list[dict[str, object]]],
+    repo_by_filename: dict[str, list[dict[str, object]]],
+    relative_path: str,
+) -> _ArtifactUnits:
+    """Resolve the existing units for one artifact filename.
+
+    Args:
+        filename: The artifact filename to look up.
+        domain_by_filename: Domain-wide rows indexed by filename.
+        repo_by_filename: Target repository rows indexed by filename.
+        relative_path: The artifact's relative path, for error
+            messages.
+
+    Returns:
+        The lone domain and repository units for *filename* (either may
+        be None when absent in that scope).
+
+    Raises:
+        click.ClickException: If either scope holds more than one unit
+            for the filename (Pulp's natural key makes that an
+            inconsistency), or the two scopes disagree on *which* unit
+            exists (snapshot drift between the listings).
+
+    """
+    domain_rows = domain_by_filename.get(filename, [])
+    if len(domain_rows) > 1:
+        raise click.ClickException(
+            "Expected at most 1 Maven content unit in Pulp domain "
+            f"for {relative_path}, found {len(domain_rows)}"
+        )
+    repo_rows = repo_by_filename.get(filename, [])
+    if len(repo_rows) > 1:
+        raise click.ClickException(
+            "Expected at most 1 Maven content unit in target "
+            f"repository for {relative_path}, found {len(repo_rows)}"
+        )
+    domain_unit = domain_rows[0] if domain_rows else None
+    repo_unit = repo_rows[0] if repo_rows else None
+    if domain_unit is not None and repo_unit is not None:
+        domain_href = _existing_unit_href(domain_unit, relative_path)
+        repo_unit_href = _existing_unit_href(repo_unit, relative_path)
+        if domain_href != repo_unit_href:
+            raise click.ClickException(
+                "Conflicting Maven content units for "
+                f"{relative_path}: domain listing returned {domain_href} "
+                f"while target repository holds {repo_unit_href}"
+            )
+    return _ArtifactUnits(domain_unit=domain_unit, repo_unit=repo_unit)
+
+
+def _note_existing_identical(
+    artifact: MavenArtifact,
+    content_href: str,
+    in_target_repo: bool,
+    repository_href: str | None,
+    verbose: bool,
+) -> bool:
+    """Echo why a matching artifact is skipped.
+
+    Args:
+        artifact: The artifact whose content is already in Pulp.
+        content_href: The existing content unit's pulp_href.
+        in_target_repo: Whether the target repository holds the unit.
+        repository_href: The target repository href, or None under
+            ``--skip-associate``.
+        verbose: Whether verbose output is enabled.
+
+    Returns:
+        True when the existing unit must be associated with the
+        repository (it is not in the target repository's latest
+        version); False when nothing more is needed.
+
+    """
+    if in_target_repo:
+        if verbose:
+            click.echo(
+                f"Skipping upload of {artifact.relative_path} - identical "
+                "content already in Pulp"
+            )
+        return False
+    if repository_href is None:
+        click.echo(
+            f"Skipping upload of {artifact.relative_path} - identical "
+            "content already in the Pulp domain; recording existing unit "
+            f"{content_href} for later association (--skip-associate)"
+        )
+    else:
+        click.echo(
+            f"Skipping upload of {artifact.relative_path} - identical "
+            "content already in the Pulp domain; associating existing unit "
+            f"{content_href} with the repository"
+        )
+    return True
+
+
+def _refuse_publication(
+    mismatches: list[str],
+    outside_repo_mismatches: list[str],
+    skip_associate_mismatches: list[str],
+) -> None:
+    """Raise the read-only refusal error, if triage found mismatches.
+
+    Both errors share the read-only guarantee: they fire after the
+    whole triage pass, before any upload or destructive replace.
+
+    Raises:
+        click.ClickException: When any mismatched artifact accumulated.
+
+    """
+    if mismatches or outside_repo_mismatches:
+        details = "\n  ".join(mismatches + outside_repo_mismatches)
+        raise click.ClickException(
+            "Refusing to publish: content already in Pulp differs from "
+            "this build and the content collision policy is 'error', or "
+            "the differing unit is not in the target repository and "
+            "cannot be replaced automatically:\n"
+            f"  {details}"
+        )
+    if skip_associate_mismatches:
+        details = "\n  ".join(skip_associate_mismatches)
+        raise click.ClickException(
+            "Refusing to publish: content already in the Pulp domain "
+            "differs from this build and cannot be replaced under "
+            "--skip-associate; re-publish without --skip-associate and "
+            "with collision policy 'replace', or resolve the mismatch "
+            f"manually:\n  {details}"
+        )
+
+
+def _triage_existing_artifacts(
+    client: PulpMavenClient,
+    repository_href: str | None,
+    uploadable: list[MavenArtifact],
+    content_collision_policy: str,
+    verbose: bool,
+    sha256_cache: dict[str, str] | None = None,
+) -> _TriageResult:
+    """Read-only pass: split artifacts into skip / associate / replace / upload.
+
+    Pulp's Maven upload endpoint deduplicates content by natural key
+    (group_id/artifact_id/version/filename) across the entire domain and
+    returns an existing unit with HTTP 201, silently discarding new
+    bytes. This pass checks every non-metadata artifact against Pulp
+    *before* anything is uploaded or deleted, so a refusal happens with
+    the repository untouched.
+
+    Lookups are batched per GAV coordinate (one repository-scoped and
+    one domain-wide listing per coordinate, indexed by filename). The
+    local digest is always computed from the file bytes that would be
+    uploaded; build-metadata checksum sidecars are not trusted because
+    earlier stages can replace a file (e.g. enriched SBOMs) without
+    regenerating its sidecar.
+
+    Outcomes per artifact:
+
+    * no domain-wide unit       -> upload
+    * identical digest, in the target repository -> skip the upload
+    * identical digest, not in the target repository (orphan or held
+      by another repository) -> skip the upload, associate the existing
+      unit with the repository instead
+    * digest mismatch, unit in the target repository -> per
+      *content_collision_policy*: 'replace' swaps the content in,
+      'skip' keeps the published bytes and skips this build's file
+      (legacy), 'error' fails closed
+    * digest mismatch, unit NOT in the target repository -> always
+      fail closed: replacing it could delete a unit another repository
+      still references
+
+    With *repository_href* None (``--skip-associate``), only the
+    domain-wide lookup runs; identical units are recorded so the later
+    batch-associate step can add them, and any mismatch fails closed
+    (replacement is not supported without repository association).
+
+    Metadata (maven-metadata.xml*) files are exempt: their content units
+    are keyed by digest, so re-uploading deduplicates harmlessly and new
+    digests create new units by design.
+
+    Returns:
+        The :class:`_TriageResult` triage outcome.
+
+    Raises:
+        click.ClickException: On any digest mismatch that is refused
+            (policy 'error', unit outside the target repository, or
+            --skip-associate), or when the repository's latest version
+            cannot be resolved, or when multiple units exist for the
+            same coordinates and filename.
+        ValueError: If *content_collision_policy* is not one of
+            :data:`COLLISION_POLICIES`.
+
+    """
+    if content_collision_policy not in COLLISION_POLICIES:
+        raise ValueError(
+            f"Invalid content collision policy: {content_collision_policy!r}"
+        )
+    latest_version: str | None = None
+    if repository_href is not None:
+        latest_version = _repository_latest_version(
+            client, repository_href, "check existing content"
+        )
+
+    # Metadata files are exempt from triage (digest-keyed content
+    # units); they always take the normal upload path.
+    to_upload: list[MavenArtifact] = [a for a in uploadable if a.is_metadata]
+    associate_hrefs: list[str] = []
+    replace_hrefs: list[str] = []
+    identical = 0
+    replaced = 0
+    collision_skipped = 0
+    collision_skipped_paths: set[str] = set()
+    mismatches: list[str] = []
+    outside_repo_mismatches: list[str] = []
+    skip_associate_mismatches: list[str] = []
+
+    coordinates = {a.coordinate for a in uploadable if not a.is_metadata}
+    # MavenCoordinate is not orderable; sort by its fields so the
+    # lookup order (and log output) is deterministic.
+    ordered = sorted(
+        coordinates,
+        key=lambda c: (c.group_id, c.artifact_id, c.version),
+    )
+    for coordinate in ordered:
+        domain_by_filename = _index_rows_by_filename(
+            client.list_artifacts(
+                group_id=coordinate.group_id,
+                artifact_id=coordinate.artifact_id,
+                version=coordinate.version,
+            )
+        )
+        repo_by_filename: dict[str, list[dict[str, object]]] = {}
+        if latest_version is not None:
+            repo_by_filename = _index_rows_by_filename(
+                client.list_artifacts(
+                    group_id=coordinate.group_id,
+                    artifact_id=coordinate.artifact_id,
+                    version=coordinate.version,
+                    repository_version_href=latest_version,
+                )
+            )
+
+        for artifact in uploadable:
+            if artifact.is_metadata or artifact.coordinate != coordinate:
+                continue
+            units = _existing_units_for(
+                artifact.file_path.name,
+                domain_by_filename,
+                repo_by_filename,
+                artifact.relative_path,
+            )
+            existing = units.domain_unit or units.repo_unit
+            if existing is None:
+                to_upload.append(artifact)
+                continue
+
+            content_href = _existing_unit_href(existing, artifact.relative_path)
+            in_target_repo = units.repo_unit is not None
+            # Always hash the bytes that would be uploaded; the
+            # build-metadata sidecar digest can be stale when an earlier
+            # stage replaced the file (e.g. enriched SBOM injection).
+            local_sha = compute_checksum(artifact.file_path, "sha256")
+            remote_sha = _existing_artifact_sha256(client, existing, sha256_cache)
+            if remote_sha == local_sha:
+                identical += 1
+                should_associate = _note_existing_identical(
+                    artifact,
+                    content_href,
+                    in_target_repo,
+                    repository_href,
+                    verbose,
+                )
+                if should_associate:
+                    associate_hrefs.append(content_href)
+                continue
+
+            detail = (
+                f"{artifact.relative_path} (Pulp has {remote_sha}, "
+                f"this build has {local_sha})"
+            )
+            outcome = _mismatch_outcome(
+                repository_href, in_target_repo, content_collision_policy
+            )
+            if outcome is _MismatchOutcome.REFUSE:
+                mismatches.append(detail)
+            elif outcome is _MismatchOutcome.OUTSIDE_REPO:
+                outside_repo_mismatches.append(
+                    f"{detail} [unit {content_href} is not in the target "
+                    "repository]"
+                )
+            elif outcome is _MismatchOutcome.REPLACE:
+                # No echo here: triage is read-only and the command may
+                # still fail closed on a later artifact; announce the
+                # replacement only once the destructive pass actually
+                # runs (in _upload_to_pulp).
+                replace_hrefs.append(content_href)
+                replaced += 1
+                to_upload.append(artifact)
+            elif outcome is _MismatchOutcome.SKIP:
+                click.echo(
+                    f"Warning: {artifact.relative_path} differs from the "
+                    f"published content ({remote_sha}); skipping this "
+                    "build's file per content collision policy 'skip' "
+                    "(legacy behavior)"
+                )
+                collision_skipped += 1
+                collision_skipped_paths.add(artifact.relative_path)
+            else:
+                # --skip-associate: no target repository is known, so
+                # whether the unit is in it cannot be determined.
+                skip_associate_mismatches.append(detail)
+
+    _refuse_publication(
+        mismatches, outside_repo_mismatches, skip_associate_mismatches
+    )
+    return _TriageResult(
+        to_upload=to_upload,
+        associate_hrefs=associate_hrefs,
+        replace_hrefs=replace_hrefs,
+        identical=identical,
+        replaced=replaced,
+        collision_skipped=collision_skipped,
+        collision_skipped_paths=frozenset(collision_skipped_paths),
+    )
+
+
+def _verify_published_state(
+    client: PulpMavenClient,
+    repository_href: str,
+    artifacts: list[MavenArtifact],
+    sha256_cache: dict[str, str] | None = None,
+) -> None:
+    """Fail unless the repository now serves exactly the local bytes.
+
+    Re-reads the repository's latest version after the uploads and the
+    repository modify, mirroring the Python publish path's closing
+    invariant: for every non-metadata artifact there must be exactly one
+    content unit with its filename in the repository, and its artifact
+    digest must equal the local file's digest. This closes the window
+    where a concurrent publish could win an upload race and have its
+    (different) content associated by this run.
+
+    Raises:
+        click.ClickException: If any artifact is missing from the
+            repository, duplicated, or published with different bytes.
+
+    """
+    if not artifacts:
+        return
+    latest_version = _repository_latest_version(
+        client, repository_href, "verify published content"
+    )
+
+    local_shas = {
+        artifact.relative_path: compute_checksum(artifact.file_path, "sha256")
+        for artifact in artifacts
+    }
+    bad: list[str] = []
+    coordinates = {a.coordinate for a in artifacts}
+    ordered = sorted(
+        coordinates,
+        key=lambda c: (c.group_id, c.artifact_id, c.version),
+    )
+    for coordinate in ordered:
+        rows = client.list_artifacts(
+            group_id=coordinate.group_id,
+            artifact_id=coordinate.artifact_id,
+            version=coordinate.version,
+            repository_version_href=latest_version,
+        )
+        by_filename: dict[str, list[dict[str, object]]] = {}
+        for row in rows:
+            filename = row.get("filename")
+            if filename:
+                by_filename.setdefault(str(filename), []).append(row)
+        for artifact in artifacts:
+            if artifact.coordinate != coordinate:
+                continue
+            filename = artifact.file_path.name
+            matches = by_filename.get(filename, [])
+            if len(matches) != 1:
+                bad.append(
+                    f"{artifact.relative_path} (expected exactly 1 content "
+                    f"unit in the repository, found {len(matches)})"
+                )
+                continue
+            remote_sha = _existing_artifact_sha256(
+                client, matches[0], sha256_cache
+            )
+            expected_sha = local_shas[artifact.relative_path]
+            if remote_sha != expected_sha:
+                bad.append(
+                    f"{artifact.relative_path} (Pulp serves {remote_sha}, "
+                    f"this build has {expected_sha})"
+                )
+    if bad:
+        details = "\n  ".join(bad)
+        raise click.ClickException(
+            "After publishing, Pulp does not hold the local content "
+            f"for:\n  {details}"
+        )
+
+
 def _upload_one(
     client: PulpMavenClient,
     artifact: MavenArtifact,
@@ -1197,6 +1785,7 @@ def _print_dry_run(
     pulp_url: str,
     pulp_auth_type: str,
     upload_workers: int,
+    content_collision_policy: str = COLLISION_POLICY_ERROR,
 ) -> None:
     """Print the actions a dry run would take."""
     click.echo(f"Distribution: {pulp_repository}")
@@ -1231,6 +1820,21 @@ def _print_dry_run(
         f"{len(build.artifacts)} artifact(s) "
         f"to {pulp_url}"
     )
+    if content_collision_policy not in COLLISION_POLICIES:
+        raise ValueError(
+            f"Invalid content collision policy: {content_collision_policy!r}"
+        )
+    if content_collision_policy != COLLISION_POLICY_ERROR:
+        click.echo(
+            "dry-run: content collision policy "
+            f"'{content_collision_policy}'; existing content with "
+            "different digests would be "
+            + (
+                "replaced"
+                if content_collision_policy == COLLISION_POLICY_REPLACE
+                else "kept, skipping this build's file"
+            )
+        )
 
 
 def _upload_to_pulp(
@@ -1251,6 +1855,7 @@ def _upload_to_pulp(
     osv_modified: str | None = None,
     repository_href: str | None = None,
     skip_associate: bool = False,
+    content_collision_policy: str = COLLISION_POLICY_ERROR,
 ) -> tuple[PublishResult, int, int, int, int]:
     """Upload artifacts to Pulp.
 
@@ -1258,6 +1863,17 @@ def _upload_to_pulp(
     but not added to the repository (no ``add_and_remove`` modify), so a later
     batch step can associate it (LWLP-6026). OSV/VEX file records are
     published as usual.
+
+    Before uploading, every non-metadata artifact is triaged against
+    Pulp (domain-wide and, unless *skip_associate* is set, against the
+    target repository's latest version): identical content is skipped
+    (no upload), and a digest mismatch fails the publish closed unless
+    the collision policy is 'replace', in which case the old content
+    units are removed in one batched destructive pass before re-upload
+    (policy 'skip' keeps the published bytes and skips this build's
+    file). This exists because the Pulp maven upload endpoint
+    deduplicates content by natural key and silently discards new bytes
+    for coordinates that already exist (LWLP-6330 follow-up).
     """
     uploaded = 0
     skipped = 0
@@ -1301,6 +1917,61 @@ def _upload_to_pulp(
             else:
                 uploadable.append(artifact)
 
+        if not skip_associate and repository_href is None:
+            click.echo(f"Resolving repository: {pulp_repository}")
+            repository_href = client.resolve_repository(pulp_repository)
+        # Digest lookups shared between triage and the closing
+        # verification so the same artifact href is fetched once.
+        sha256_cache: dict[str, str] = {}
+        # Everything this run intends the repository to hold (uploaded,
+        # replaced, skipped-identical, or associated); used for the
+        # closing verification after the repository modify.
+        intended = [a for a in uploadable if not a.is_metadata]
+        # Default outcome: nothing to triage (metadata-only or empty
+        # upload list) -> upload everything as-is.
+        triage = _TriageResult(
+            to_upload=uploadable,
+            associate_hrefs=[],
+            replace_hrefs=[],
+        )
+        if any(not a.is_metadata for a in uploadable):
+            triage = _triage_existing_artifacts(
+                client,
+                None if skip_associate else repository_href,
+                uploadable,
+                content_collision_policy,
+                ctx.verbose,
+                sha256_cache,
+            )
+        uploadable = triage.to_upload
+        identical = triage.identical
+        replaced = triage.replaced
+        collision_skipped = triage.collision_skipped
+        associate_hrefs = triage.associate_hrefs
+        replaced_href_set = frozenset(triage.replace_hrefs)
+        if identical or replaced or collision_skipped:
+            click.echo(
+                f"Existing content: {identical} identical (skipped), "
+                f"{replaced} replaced, {collision_skipped} differing "
+                "kept per collision policy"
+            )
+        if triage.replace_hrefs:
+            # Destructive pass, batched: one modify, one destroy sweep,
+            # one orphan cleanup, all before any upload runs. Only
+            # reachable when not skip_associate (mismatches fail closed
+            # there), so repository_href is always resolved.
+            assert repository_href is not None
+            for content_href in triage.replace_hrefs:
+                click.echo(
+                    f"Replacing existing content {content_href} (digest mismatch)"
+                )
+            # PulpError propagates to the publish command's handler,
+            # which reports the HTTP status and response body.
+            client.replace_content_units(repository_href, triage.replace_hrefs)
+        # Units that already exist with the right bytes but are not in
+        # the target repository: associate them instead of re-uploading.
+        content_unit_hrefs.extend(associate_hrefs)
+
         with ThreadPoolExecutor(max_workers=upload_workers) as executor:
             future_to_artifact: dict[Future[ContentUnit], MavenArtifact] = {
                 executor.submit(
@@ -1311,31 +1982,30 @@ def _upload_to_pulp(
 
             for future in as_completed(future_to_artifact):
                 artifact = future_to_artifact[future]
-                try:
-                    content_unit = future.result()
-                except PulpError as e:
-                    if e.status_code != 503:
-                        raise
-                    click.echo(
-                        f"Warning: Pulp returned recoverable HTTP 503 for "
-                        f"{artifact.relative_path}; continuing with the "
-                        "publish loop."
+                # Any PulpError (including HTTP 503) propagates and fails
+                # the publish rather than continuing green with missing
+                # bytes (matching the Python publish path).
+                content_unit = future.result()
+                if content_unit.pulp_href in replaced_href_set:
+                    # Pulp deduplicated against a unit we believed
+                    # deleted (e.g. another repository still holds it);
+                    # the publish would silently re-add the old bytes.
+                    raise click.ClickException(
+                        f"Upload of {artifact.relative_path} returned "
+                        f"replaced content unit {content_unit.pulp_href}; "
+                        "refusing to publish stale content"
                     )
-                    continue
                 content_unit_hrefs.append(content_unit.pulp_href)
                 uploaded += 1
 
         if content_unit_hrefs and skip_associate:
             click.echo(
                 f"Skipping association: {len(content_unit_hrefs)} content "
-                "unit(s) uploaded but not added to the repository "
-                "(--skip-associate)"
+                "unit(s) uploaded or matched but not added to the "
+                "repository (--skip-associate)"
             )
         elif content_unit_hrefs:
-            if repository_href is None:
-                click.echo(f"Resolving repository: {pulp_repository}")
-                repository_href = client.resolve_repository(pulp_repository)
-
+            assert repository_href is not None
             click.echo(
                 f"Adding {len(content_unit_hrefs)} content unit(s) to repository"
             )
@@ -1346,6 +2016,24 @@ def _upload_to_pulp(
 
             if ctx.verbose:
                 click.echo(f"  -> repository version: {repository_version}")
+
+        if not skip_associate and repository_href is not None:
+            # Closing invariant (mirrors the Python publish path): the
+            # repository must now serve exactly this build's bytes --
+            # including files skipped as identical and units associated
+            # from elsewhere in the domain, not just what was uploaded.
+            # Files kept under collision policy 'skip' are excluded:
+            # for those the published bytes are the accepted outcome.
+            _verify_published_state(
+                client,
+                repository_href,
+                [
+                    a
+                    for a in intended
+                    if a.relative_path not in triage.collision_skipped_paths
+                ],
+                sha256_cache,
+            )
 
         if file_client and file_repo_href and pulp_file_repository:
             if osv_modified is not None:
@@ -1393,6 +2081,9 @@ def _upload_to_pulp(
         security_metadata_skipped=file_skipped,
         vex_repository=pulp_vex_repository if vex_uploaded else None,
         vex_uploaded=vex_uploaded,
+        artifacts_identical=identical,
+        artifacts_replaced=replaced,
+        artifacts_collision_skipped=collision_skipped,
     )
     return publish_result, uploaded, skipped, file_uploaded, vex_uploaded
 
@@ -1559,6 +2250,24 @@ def _print_verbose_artifact_info(
     ),
 )
 @click.option(
+    "--content-collision-policy",
+    envvar="SLAN_CUAN_PUBLISH_CONTENT_COLLISION_POLICY",
+    type=click.Choice(COLLISION_POLICIES),
+    default=COLLISION_POLICY_ERROR,
+    show_default=True,
+    help=(
+        "What to do when content already published to Pulp differs from "
+        "this build's file under the same coordinates: 'error' fails the "
+        "publish closed (production default), 'replace' swaps in this "
+        "build's content (destructive: removes the old content unit and "
+        "the repository versions referencing it; intended for stage "
+        "landing repositories; assumes no concurrent publishes), 'skip' "
+        "keeps the published content and skips this build's file with a "
+        "warning (legacy filename-skip behavior; for migration only). "
+        "Identical content is always skipped regardless of policy."
+    ),
+)
+@click.option(
     "--pulp-file-repository",
     envvar="SLAN_CUAN_PUBLISH_PULP_FILE_REPOSITORY",
     type=str,
@@ -1657,6 +2366,7 @@ def publish(
     upload_workers: int,
     require_supply_chain_metadata: bool,
     skip_associate: bool,
+    content_collision_policy: str,
     pulp_file_repository: str | None,
     pulp_vex_repository: str | None,
     pulp_task_timeout: float,
@@ -1674,6 +2384,14 @@ def publish(
     pulp_vex_repository = (
         pulp_vex_repository.strip() or None if pulp_vex_repository else None
     )
+    if skip_associate and content_collision_policy != COLLISION_POLICY_ERROR:
+        raise click.ClickException(
+            f"content collision policy '{content_collision_policy}' cannot "
+            "be combined with --skip-associate: without repository "
+            "association there is no target repository, so any mismatch "
+            "fails closed. Re-publish without --skip-associate, or resolve "
+            "the mismatch manually."
+        )
     github_osv_repo = github_osv_repo.strip() or None if github_osv_repo else None
     github_osv_token = (
         github_osv_token.strip() or None if github_osv_token else None
@@ -1819,6 +2537,7 @@ def publish(
                 pulp_url=pulp_url,
                 pulp_auth_type=pulp_auth_type,
                 upload_workers=upload_workers,
+                content_collision_policy=content_collision_policy,
             )
             return
 
@@ -1902,6 +2621,7 @@ def publish(
                 pulp_url=pulp_url,
                 pulp_auth_type=pulp_auth_type,
                 upload_workers=upload_workers,
+                content_collision_policy=content_collision_policy,
             )
             return
 
@@ -1936,6 +2656,7 @@ def publish(
             upload_workers=upload_workers,
             repository_href=repository_href,
             skip_associate=skip_associate,
+            content_collision_policy=content_collision_policy,
             osv_modified=osv_modified,
         )
 
@@ -1986,6 +2707,21 @@ def publish(
         write_tekton_result(
             ctx.tekton_results_dir, "ARTIFACTS_SKIPPED", str(skipped)
         )
+        write_tekton_result(
+            ctx.tekton_results_dir,
+            "ARTIFACTS_IDENTICAL",
+            str(publish_result.artifacts_identical),
+        )
+        write_tekton_result(
+            ctx.tekton_results_dir,
+            "ARTIFACTS_REPLACED",
+            str(publish_result.artifacts_replaced),
+        )
+        write_tekton_result(
+            ctx.tekton_results_dir,
+            "ARTIFACTS_COLLISION_SKIPPED",
+            str(publish_result.artifacts_collision_skipped),
+        )
         artifact_outputs = {
             "uri": f"{pulp_url}/pulp/maven/{pulp_repository}/",
             "digest": "",
@@ -2031,10 +2767,20 @@ def publish(
             github_osv_commit or "",
         )
 
+        triage_parts: list[str] = []
+        if publish_result.artifacts_identical:
+            triage_parts.append(f"{publish_result.artifacts_identical} identical")
+        if publish_result.artifacts_replaced:
+            triage_parts.append(f"{publish_result.artifacts_replaced} replaced")
+        if publish_result.artifacts_collision_skipped:
+            triage_parts.append(
+                f"{publish_result.artifacts_collision_skipped} collision-skipped"
+            )
+        triage_suffix = f" ({', '.join(triage_parts)})" if triage_parts else ""
         click.echo(
             f"Published: {uploaded} artifact(s) "
             f"uploaded, {skipped} skipped, "
-            f"{len(build.coordinates)} coordinate(s)"
+            f"{len(build.coordinates)} coordinate(s){triage_suffix}"
         )
 
     except PulpError as e:

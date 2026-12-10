@@ -188,8 +188,7 @@ class TestUploadCommand:
     ) -> None:
         """A digest mismatch with --allow-content-replace replaces content.
 
-        Verifies the remove -> destroy-holding-versions -> orphan-cleanup ->
-        re-upload sequence happens, in that order.
+        Verifies the replace runs before the re-upload and repository add.
         """
         files_dir = tmp_path / "files"
         _touch_tgz(files_dir, "pkg-1.0.0.tgz")
@@ -201,10 +200,6 @@ class TestUploadCommand:
         }
         mocks.client.get_artifact_sha256.return_value = "remotesha"
         mocks.checksum.return_value = "localsha"
-        mocks.client.list_repository_versions_holding.return_value = [
-            "/api/v3/repositories/npm/npm/abc/versions/1/",
-            "/api/v3/repositories/npm/npm/abc/versions/2/",
-        ]
 
         result = runner.invoke(
             main,
@@ -217,30 +212,68 @@ class TestUploadCommand:
         )
 
         assert result.exit_code == 0, result.output
-        relevant = {
-            "modify_repository",
-            "list_repository_versions_holding",
-            "destroy_repository_version",
-            "orphan_cleanup",
-            "upload_content",
-        }
+        # The replace dance is delegated to the shared client method
+        # (unit-tested in tests/pulp/clients/base_test.py); verify it
+        # runs before the re-upload and repository add.
+        mocks.client.replace_content_units.assert_called_once_with(
+            _REPO_HREF, [existing_href]
+        )
         order = [
-            name for name, _, _ in mocks.client.mock_calls if name in relevant
+            name
+            for name, _, _ in mocks.client.mock_calls
+            if name
+            in {"replace_content_units", "upload_content", "modify_repository"}
         ]
         assert order == [
-            "modify_repository",
-            "list_repository_versions_holding",
-            "destroy_repository_version",
-            "destroy_repository_version",
-            "orphan_cleanup",
+            "replace_content_units",
             "upload_content",
             "modify_repository",
         ]
-        mocks.client.modify_repository.assert_any_call(
-            _REPO_HREF, [], remove_content_unit_hrefs=[existing_href]
-        )
-        mocks.client.orphan_cleanup.assert_called_once_with([existing_href])
         assert "Uploaded (1)" in result.output
+
+    def test_upload_replace_pulp_error_fails_only_that_file(
+        self, runner: CliRunner, tmp_path: Path, mocks: SimpleNamespace
+    ) -> None:
+        """A PulpError during the replace dance fails that file only."""
+        files_dir = tmp_path / "files"
+        _touch_tgz(files_dir, "pkg-1.0.0.tgz")
+        _touch_tgz(files_dir, "other-2.0.0.tgz")
+        mocks.read_metadata.side_effect = [("other", "2.0.0"), ("pkg", "1.0.0")]
+
+        def _find(name, version, repository_version_href):
+            # Only "pkg" already exists (with different bytes).
+            if name == "pkg":
+                return {
+                    "pulp_href": "/api/v3/content/npm/packages/existing/",
+                    "artifact": "/api/v3/artifacts/abc/",
+                }
+            return None
+
+        mocks.client.find_by_name_version.side_effect = _find
+        mocks.client.get_artifact_sha256.return_value = "remotesha"
+        mocks.checksum.return_value = "localsha"
+        mocks.client.replace_content_units.side_effect = PulpError(
+            message="Content unit X still exists after orphan cleanup",
+            status_code=0,
+            response_body="",
+        )
+
+        result = runner.invoke(
+            main,
+            [
+                *_BASE_ARGS,
+                "--files-dir",
+                str(files_dir),
+                "--allow-content-replace",
+            ],
+        )
+
+        # The batch exits nonzero because one file failed...
+        assert result.exit_code != 0
+        assert "Failed (1)" in result.output
+        assert "still exists after orphan cleanup" in result.output
+        # ...but the other package still uploads normally.
+        assert mocks.client.upload_content.called
 
     def test_upload_fails_mismatched_package_when_replace_not_allowed(
         self, runner: CliRunner, tmp_path: Path, mocks: SimpleNamespace
@@ -260,8 +293,7 @@ class TestUploadCommand:
 
         assert result.exit_code != 0
         mocks.client.modify_repository.assert_not_called()
-        mocks.client.destroy_repository_version.assert_not_called()
-        mocks.client.orphan_cleanup.assert_not_called()
+        mocks.client.replace_content_units.assert_not_called()
         mocks.client.upload_content.assert_not_called()
         assert "Failed (1)" in result.output
 
@@ -879,8 +911,7 @@ class TestArtifactDetailFallback:
         assert "Uploaded (1)" in result.output
         assert "Failed (1)" in result.output
         assert "no sha256" in result.output
-        mocks.client.destroy_repository_version.assert_not_called()
-        mocks.client.orphan_cleanup.assert_not_called()
+        mocks.client.replace_content_units.assert_not_called()
         mocks.client.upload_content.assert_called_once_with(
             tgz_b, "b", "1.0.0", labels=None
         )

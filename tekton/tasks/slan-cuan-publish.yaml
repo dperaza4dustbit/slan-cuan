@@ -84,6 +84,17 @@ spec:
         still published.
       type: string
       default: "false"
+    - name: CONTENT_COLLISION_POLICY
+      description: >-
+        What to do when content already in Pulp differs from this build's
+        file under the same coordinates: "error" (default, production) fails
+        the publish closed; "replace" (stage landing repositories) swaps in
+        this build's content, destroying the old content unit and the
+        repository versions referencing it; "skip" (legacy migration only)
+        keeps the published content and skips this build's file with a
+        warning. Identical content is always skipped regardless of policy.
+      type: string
+      default: "error"
     - name: PULP_FILE_REPOSITORY
       description: Pulp File repository name for OSV upload.
       type: string
@@ -170,7 +181,17 @@ spec:
     - name: ARTIFACTS_UPLOADED
       description: Number of artifacts uploaded to Pulp.
     - name: ARTIFACTS_SKIPPED
-      description: Number of artifacts skipped during upload.
+      description: Number of artifacts skipped during upload (missing on disk).
+    - name: ARTIFACTS_IDENTICAL
+      description: Number of artifacts skipped because identical content was already in Pulp.
+    - name: ARTIFACTS_REPLACED
+      description: >-
+        Number of artifacts whose existing Pulp content was replaced
+        (CONTENT_COLLISION_POLICY=replace).
+    - name: ARTIFACTS_COLLISION_SKIPPED
+      description: >-
+        Number of artifacts skipped because published content with
+        different bytes won (CONTENT_COLLISION_POLICY=skip).
     - name: PUBLISHED_ARTIFACT_OUTPUTS
       description: >-
         JSON object for Tekton Chains SLSA provenance.
@@ -282,6 +303,8 @@ spec:
           value: $(params.REQUIRE_SUPPLY_CHAIN_METADATA)
         - name: SLAN_CUAN_PUBLISH_SKIP_ASSOCIATE
           value: $(params.SKIP_ASSOCIATE)
+        - name: SLAN_CUAN_PUBLISH_CONTENT_COLLISION_POLICY
+          value: $(params.CONTENT_COLLISION_POLICY)
         - name: SLAN_CUAN_PUBLISH_PULP_FILE_REPOSITORY
           value: $(params.PULP_FILE_REPOSITORY)
         - name: SLAN_CUAN_PUBLISH_PULP_VEX_REPOSITORY

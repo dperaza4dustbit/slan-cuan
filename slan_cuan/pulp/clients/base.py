@@ -17,6 +17,8 @@ from slan_cuan.pulp.constants import (
     AUTH_TYPE_TBR,
     AUTH_TYPES,
     DEFAULT_TIMEOUT_SECONDS,
+    DOMAIN_REPOSITORY_VERSIONS_API_PATH_TEMPLATE,
+    REPOSITORY_VERSIONS_API_PATH_TEMPLATE,
     TASK_CANCEL_TIMEOUT_SECONDS,
 )
 from slan_cuan.pulp.exceptions import PulpError
@@ -751,6 +753,290 @@ class PulpClientBase:
         """
         for key, value in labels.items():
             self.set_label(href, key, value)
+
+    def replace_content_units(
+        self,
+        repository_href: str,
+        content_hrefs: list[str],
+        *,
+        max_destroy_rounds: int = 10,
+    ) -> None:
+        """Replace published content units: remove, destroy, orphan-clean.
+
+        Pulp content is immutable and deduplicated by natural key across
+        the whole domain: while the old units exist, re-uploading the
+        same coordinates returns them and discards the new bytes. The
+        only way to replace published content is to remove the units
+        from the repository, destroy every repository version still
+        referencing them, orphan-clean the units (and their artifacts),
+        and only then upload the new bytes.
+
+        The removal and cleanup are one (polled) Pulp task each, and
+        the version destruction is one sweep -- a DELETE per remaining
+        version, deduplicated across units -- instead of one modify and
+        cleanup per unit. Before anything is mutated, each unit is
+        checked against the domain-wide repository version listing: if
+        a repository other than *repository_href* still holds the unit,
+        the replacement is refused outright, because removing it from
+        the target would destroy the target's version history while
+        the unit survives elsewhere (the target repository would be
+        left without the content and there is no way to finish the
+        swap). The version listing is re-queried from the
+        first page after every destroy round, so versions created
+        between rounds are caught; a version created after the final
+        re-list is caught instead by the post-cleanup verification,
+        which requires every unit to really be gone (404) before the
+        caller re-uploads.
+
+        This method is for plugins whose natural key does NOT include a
+        digest (Maven: GAV + filename; npm: name + version), where a new
+        content unit cannot exist while the old one does. Plugins whose
+        natural key includes the digest (Python: filename + sha256; File)
+        do NOT need this dance: upload the new unit first and swap it in
+        with a single ``modify_repository(add, remove)`` call instead --
+        see the Python publish path for an example. Shared by the Java
+        (Maven) and JavaScript (npm) publish paths; replacement is
+        destructive and assumes no concurrent publishes touch the same
+        repository or natural keys.
+
+        Args:
+            repository_href: The pulp_href of the repository the units
+                are published through.
+            content_hrefs: The pulp_href values of the content units to
+                replace.
+            max_destroy_rounds: Maximum destroy/re-list rounds before
+                giving up (guards against concurrent version creation
+                keeping the loop alive).
+
+        Raises:
+            PulpError: If versions still hold the units after
+                *max_destroy_rounds* destroy rounds, if a unit
+                survives orphan cleanup with anything other than a 404
+                (i.e. it is still referenced by a repository outside
+                this flow and must be removed manually), or if, before
+                any mutation, a repository other than *repository_href*
+                is found to hold one of the units.
+
+        """
+        if not content_hrefs:
+            return
+        if max_destroy_rounds < 1:
+            raise PulpError(
+                "max_destroy_rounds must be at least 1",
+                status_code=0,
+                response_body="",
+            )
+        unique_hrefs = list(dict.fromkeys(content_hrefs))
+        for href in unique_hrefs:
+            other_holders = sorted(
+                version_href
+                for version_href in self.list_all_repository_versions_holding(
+                    href
+                )
+                if not version_href.startswith(repository_href)
+            )
+            if other_holders:
+                raise PulpError(
+                    f"Content unit {href} is also held by repository "
+                    f"versions outside {repository_href}: "
+                    f"{', '.join(other_holders)}; removing it from the "
+                    "target repository would destroy the target's version "
+                    "history while the unit survives elsewhere, leaving "
+                    "the target degraded. Remove the unit from the other "
+                    "repository first, or replace it there.",
+                    status_code=0,
+                    response_body="",
+                )
+        self.modify_repository(
+            repository_href, [], remove_content_unit_hrefs=unique_hrefs
+        )
+
+        def _versions_holding() -> set[str]:
+            version_hrefs: set[str] = set()
+            for href in unique_hrefs:
+                version_hrefs.update(
+                    self.list_repository_versions_holding(repository_href, href)
+                )
+            return version_hrefs
+
+        version_hrefs = _versions_holding()
+        rounds = 0
+        while version_hrefs and rounds < max_destroy_rounds:
+            for version_href in sorted(version_hrefs):
+                self.destroy_repository_version(version_href)
+            rounds += 1
+            version_hrefs = _versions_holding()
+        if version_hrefs:
+            raise PulpError(
+                f"Repository versions {sorted(version_hrefs)} still "
+                f"reference replaced content after {max_destroy_rounds} "
+                f"destroy rounds: {', '.join(sorted(unique_hrefs))}",
+                status_code=0,
+                response_body="",
+            )
+        self.orphan_cleanup(unique_hrefs)
+        for href in unique_hrefs:
+            try:
+                self.get_resource(href)
+            except PulpError as e:
+                if e.status_code == 404:
+                    continue
+                raise
+            raise PulpError(
+                f"Content unit {href} still exists after orphan cleanup; "
+                "it is probably referenced by another repository in the "
+                "Pulp domain. Remove it manually before re-publishing.",
+                status_code=0,
+                response_body="",
+            )
+
+    def get_artifact_sha256(self, artifact_href: str) -> str:
+        """Fetch the sha256 digest of an artifact.
+
+        Args:
+            artifact_href: The pulp_href of the artifact.
+
+        Returns:
+            The artifact's sha256 hex digest.
+
+        Raises:
+            PulpError: If the GET request fails, the response isn't a
+                JSON object, or its ``sha256`` field is missing, null,
+                empty, or not a string. Raising (rather than returning a
+                sentinel) keeps a malformed response from being mistaken
+                for a digest mismatch, which would trigger the
+                destructive replace path.
+
+        """
+        response = self._request(
+            "GET",
+            artifact_href,
+            "Artifact lookup",
+            headers=self._config.custom_headers or None,
+        )
+        response_data = parse_json_dict(response, "Artifact", PulpError)
+        sha256 = response_data.get("sha256")
+        if not isinstance(sha256, str) or not sha256:
+            raise PulpError(
+                f"Artifact response for {artifact_href} has no usable "
+                f"sha256 (got {sha256!r})",
+                status_code=response.status_code,
+                response_body=response.text,
+            )
+        return sha256
+
+    def get_resource(self, resource_href: str) -> dict[str, object]:
+        """Fetch the full detail record for any Pulp resource by href.
+
+        Used for content units, repositories, artifacts, etc., and as a
+        fallback when a content list response omits fields (e.g.
+        ``artifact``) that the detail endpoint returns. Named
+        ``get_resource`` (not ``get_content``) because
+        ``PulpFileClient.get_content`` already uses that name with a
+        different (repository, relative_path) signature.
+
+        Args:
+            resource_href: The pulp_href of the resource.
+
+        Returns:
+            The full parsed JSON body of the detail response.
+
+        Raises:
+            PulpError: If the GET request fails (including 404 when the
+                resource no longer exists) or the response isn't a JSON
+                object.
+
+        """
+        response = self._request(
+            "GET",
+            resource_href,
+            "Resource lookup",
+            headers=self._config.custom_headers or None,
+        )
+        return parse_json_dict(response, "Resource", PulpError)
+
+    def destroy_repository_version(self, version_href: str) -> None:
+        """Delete a repository version, polling the task if one is returned.
+
+        Args:
+            version_href: The pulp_href of the repository version to
+                delete.
+
+        Raises:
+            PulpError: If the delete request fails or task polling fails.
+
+        """
+        response = self._request(
+            "DELETE",
+            version_href,
+            "Repository version delete",
+            headers=self._config.custom_headers or None,
+        )
+
+        try:
+            response_data = response.json()
+        except ValueError:
+            response_data = None
+
+        if isinstance(response_data, dict) and "task" in response_data:
+            self.poll_task(str(response_data["task"]))
+
+    def list_repository_versions_holding(
+        self, repository_href: str, content_href: str
+    ) -> list[str]:
+        """List repository version hrefs that still hold a content unit.
+
+        Args:
+            repository_href: The pulp_href of the repository.
+            content_href: The pulp_href of the content unit to search for.
+
+        Returns:
+            List of repository version pulp_href values, across all pages.
+
+        Raises:
+            PulpError: If any page request fails.
+
+        """
+        versions_url = REPOSITORY_VERSIONS_API_PATH_TEMPLATE.format(
+            repository_href=repository_href
+        )
+        rows = self.list_content(versions_url, content=content_href)
+        return [str(row["pulp_href"]) for row in rows]
+
+    def list_all_repository_versions_holding(
+        self, content_href: str
+    ) -> list[str]:
+        """List every repository version in the domain holding a unit.
+
+        Uses the domain-wide repository version listing (all
+        repositories in the Pulp domain), filtered server-side by
+        content unit href, so callers can detect units that are co-held
+        by repositories other than the one being published through.
+
+        Args:
+            content_href: The pulp_href of the content unit to search
+                for.
+
+        Returns:
+            List of repository version pulp_href values across every
+            repository in the domain, across all pages.
+
+        Raises:
+            PulpError: If any page request fails or domain is not set.
+
+        """
+        if self._config.domain is None:
+            raise PulpError(
+                "Domain is required for repository version listing. Set "
+                "--pulp-domain.",
+                status_code=0,
+                response_body="",
+            )
+        list_url = DOMAIN_REPOSITORY_VERSIONS_API_PATH_TEMPLATE.format(
+            domain=self._config.domain
+        )
+        rows = self.list_content(list_url, content=content_href)
+        return [str(row["pulp_href"]) for row in rows]
 
     def list_content(
         self, list_url: str, **filters: str

@@ -103,6 +103,7 @@ Labels are also:
 | `--pulp-client-key` | path | When `cert` | -- | Client key for entitlement cert auth |
 | `--upload-workers` | integer | No | `4` | Number of concurrent upload threads |
 | `--skip-associate` | flag | No | off | Upload and label content but skip the repository modify (see Skip Association) |
+| `--content-collision-policy` | choice | No | `error` | Behavior when published content differs from this build under the same coordinates: `error`, `replace`, or `skip` (see Content Triage and Replacement) |
 | `--pulp-file-repository` | string | When OSV present | -- | Pulp File repository name for OSV upload |
 | `--pulp-vex-repository` | string | When VEX present | -- | Pulp File repository name for VEX upload |
 | `--github-osv-repo` | string | No | -- | GitHub repo (`owner/name`) to also publish OSV records to |
@@ -130,12 +131,82 @@ See [CLI Reference](cli.md#environment-variables) for naming conventions.
 | `--pulp-client-key` | `SLAN_CUAN_PUBLISH_PULP_CLIENT_KEY` |
 | `--upload-workers` | `SLAN_CUAN_PUBLISH_UPLOAD_WORKERS` |
 | `--skip-associate` | `SLAN_CUAN_PUBLISH_SKIP_ASSOCIATE` |
+| `--content-collision-policy` | `SLAN_CUAN_PUBLISH_CONTENT_COLLISION_POLICY` |
 | `--pulp-file-repository` | `SLAN_CUAN_PUBLISH_PULP_FILE_REPOSITORY` |
 | `--pulp-vex-repository` | `SLAN_CUAN_PUBLISH_PULP_VEX_REPOSITORY` |
 | `--github-osv-repo` | `SLAN_CUAN_PUBLISH_GITHUB_OSV_REPO` |
 | `--github-osv-token` | `SLAN_CUAN_PUBLISH_GITHUB_OSV_TOKEN` |
 | `--github-osv-branch` | `SLAN_CUAN_PUBLISH_GITHUB_OSV_BRANCH` |
 | `--github-osv-path` | `SLAN_CUAN_PUBLISH_GITHUB_OSV_PATH` |
+
+## Content Triage and Replacement
+
+Pulp deduplicates Maven content by natural key (group ID, artifact ID,
+version, filename) across the whole domain: uploading a file whose
+coordinates already exist returns the *existing* content unit with HTTP
+201 and silently discards the new bytes. A plain re-release therefore
+never updates published content.
+
+Before uploading, every non-metadata artifact is checked against Pulp
+(the local digest is computed from the actual file bytes, never from
+checksum sidecars, because earlier stages can replace files without
+regenerating them):
+
+| Condition | Outcome |
+|-----------|---------|
+| No unit with the same coordinates in the domain | Upload |
+| Identical digest, unit in the target repository | Skip the upload |
+| Identical digest, unit not in the target repository | Skip the upload and associate the existing unit |
+| Different digest, unit in the target repository | Per `--content-collision-policy` (default **fail closed**) |
+| Different digest, unit not in the target repository | Always fail closed (cannot be replaced automatically) |
+
+With policy `replace`, mismatched units in the target
+repository are replaced in one batched destructive pass (remove from the
+repository, destroy the repository versions referencing them, orphan
+clean, verify deletion, re-upload, and verify the re-upload did not
+deduplicate back to a replaced unit). Before anything is mutated, each
+unit is also checked against the domain-wide repository version
+listing: if any repository other than the target still holds it, the
+replace is refused outright (removing it here would destroy the
+target's version history while the unit survives elsewhere, leaving
+the target degraded). Replacement destroys repository
+version history and assumes no concurrent publishes touch the same
+repository or coordinates.
+
+Under `--skip-associate` only the domain-wide check runs: identical
+units are recorded for the later batch-associate step, and any mismatch
+fails closed (only policy `error` can be combined with
+`--skip-associate`; `replace` and `skip` are rejected).
+
+`maven-metadata.xml*` files are exempt from triage (their content
+units are keyed by digest, so re-uploading is harmless) and are
+always uploaded.
+
+Policy `skip` keeps the published bytes and skips this build's file
+with a warning (the legacy filename-skip behavior); it exists for
+migration only and should not be a steady state.
+
+The policy is designed to be set per environment through the
+release plan admission (e.g. `replace` on stage landing repositories,
+`error` in production), like the Pulp repository itself.
+
+The publish result records `artifacts_identical` (skipped because
+identical content was already in Pulp), `artifacts_replaced`, and
+`artifacts_collision_skipped` separately from `artifacts_skipped` (files missing on disk).
+
+## Published-State Verification
+
+After the repository modify, the publish re-reads the repository's
+latest version and verifies that every non-metadata artifact it
+intends the repository to hold (uploads, replaced files, skipped-
+identical files, and associated existing units) is published with
+exactly one content unit whose digest matches the local bytes.
+Digest lookups are shared with the triage pass, so each existing
+artifact's digest is fetched from Pulp once per publish. The
+verification runs whenever the publish associates content into the
+repository; under `--skip-associate` nothing is associated, so it does
+not run there. Files kept under collision policy `skip` are excluded:
+for those, the published bytes are the accepted outcome.
 
 ## Security Metadata (OSV) Publication
 
@@ -227,8 +298,9 @@ After exhausting retries — or on a non-retriable failure such as bad
 credentials or a protected branch — the command fails the run (non-zero exit)
 rather than letting the pipeline go green on a partial publish. This is safe
 because the whole command is cleanly retriable: Pulp Maven content is
-content-addressed (a re-upload reuses the existing content unit and re-adding it
-to the repository is a no-op), OSV advisories and VEX documents already
+deduplicated by natural key and the publish triage skips files whose identical
+content is already in the target repository (see Content Triage and
+Replacement), OSV advisories and VEX documents already
 published for the build are kept (see below), and the GitHub push is idempotent
 (in-sync → no commit). Re-running `publish` after a GitHub failure therefore
 converges without duplicating anything.

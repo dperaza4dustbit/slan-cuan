@@ -14,6 +14,30 @@ from slan_cuan.pulp.exceptions import PulpError
 from slan_cuan.pulp.models import MavenDistribution, PulpConfig
 
 
+def _client_for(
+    handler: Callable,
+    custom_headers: dict[str, str] | None = None,
+) -> PulpMavenClient:
+    """Build a PulpMavenClient backed by a mock httpx transport."""
+    transport = httpx.MockTransport(handler)
+    config = PulpConfig(
+        base_url="https://pulp.example.com",
+        verify_ssl=True,
+        auth_type="tbr",
+        domain="lightwell",
+        username="testuser",
+        password="testpass",
+        custom_headers=custom_headers or {},
+    )
+    client = PulpMavenClient(config, "test-dist")
+    client._client.close()
+    client._client = httpx.Client(
+        transport=transport,
+        base_url="https://pulp.example.com",
+    )
+    return client
+
+
 class TestListDistributions:
     """Tests for list_distributions()."""
 
@@ -786,3 +810,140 @@ class TestUploadMetadata:
         assert decoded_labels == {
             "source_image": "quay.io/test/image@sha256:def",
         }
+
+
+class TestListArtifacts:
+    """Tests for list_artifacts()."""
+
+    def test_domain_wide_listing_sends_gav_filters(self) -> None:
+        """GAV filters are sent; rows are filtered client-side."""
+        captured_params = None
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal captured_params
+            captured_params = dict(request.url.params)
+            return httpx.Response(
+                200,
+                json={
+                    "results": [
+                        {
+                            "pulp_href": "/api/v3/content/maven/artifact/1/",
+                            "group_id": "org.example",
+                            "artifact_id": "artifact",
+                            "version": "1.0.0",
+                            "filename": "artifact-1.0.0.jar",
+                            "artifact": "/api/v3/artifacts/a/",
+                        },
+                        # Server-side filter drift safety: a row for a
+                        # different coordinate is dropped client-side.
+                        {
+                            "pulp_href": "/api/v3/content/maven/artifact/2/",
+                            "group_id": "org.other",
+                            "artifact_id": "artifact",
+                            "version": "1.0.0",
+                            "filename": "artifact-1.0.0.jar",
+                            "artifact": "/api/v3/artifacts/b/",
+                        },
+                        # Rows without a filename cannot be indexed.
+                        {
+                            "pulp_href": "/api/v3/content/maven/artifact/3/",
+                            "group_id": "org.example",
+                            "artifact_id": "artifact",
+                            "version": "1.0.0",
+                        },
+                    ]
+                },
+            )
+
+        client = _client_for(handler)
+        try:
+            rows = client.list_artifacts(
+                group_id="org.example",
+                artifact_id="artifact",
+                version="1.0.0",
+            )
+        finally:
+            client.close()
+
+        assert captured_params is not None
+        assert captured_params["group_id"] == "org.example"
+        assert captured_params["artifact_id"] == "artifact"
+        assert captured_params["version"] == "1.0.0"
+        assert "repository_version" not in captured_params
+        assert [r["pulp_href"] for r in rows] == [
+            "/api/v3/content/maven/artifact/1/"
+        ]
+
+    def test_repository_version_scope_is_sent(self) -> None:
+        """The repository_version filter is sent when scoping."""
+        captured_params = None
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal captured_params
+            captured_params = dict(request.url.params)
+            return httpx.Response(200, json={"results": []})
+
+        client = _client_for(handler)
+        try:
+            client.list_artifacts(
+                group_id="org.example",
+                artifact_id="artifact",
+                version="1.0.0",
+                repository_version_href=(
+                    "/api/v3/repositories/maven/maven/1/versions/2/"
+                ),
+            )
+        finally:
+            client.close()
+
+        assert captured_params is not None
+        assert (
+            captured_params["repository_version"]
+            == "/api/v3/repositories/maven/maven/1/versions/2/"
+        )
+
+    def test_list_artifacts_sends_custom_headers(self) -> None:
+        """list_artifacts forwards custom_headers to Pulp."""
+        captured_headers: dict[str, str] = {}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal captured_headers
+            captured_headers = dict(request.headers)
+            return httpx.Response(200, json={"results": []})
+
+        client = _client_for(
+            handler, custom_headers={"X-TASK-DIAGNOSTICS": "pyinstrument"}
+        )
+        try:
+            assert (
+                client.list_artifacts(
+                    group_id="org.example",
+                    artifact_id="artifact",
+                    version="1.0.0",
+                )
+                == []
+            )
+        finally:
+            client.close()
+        assert captured_headers.get("x-task-diagnostics") == "pyinstrument"
+
+    def test_domain_required(self) -> None:
+        """A missing domain fails before any request."""
+        config = PulpConfig(
+            base_url="https://pulp.example.com",
+            verify_ssl=True,
+            auth_type="tbr",
+            domain=None,
+            username="testuser",
+            password="testpass",
+        )
+        client = PulpMavenClient(config, "test-dist")
+        try:
+            with pytest.raises(PulpError, match="Domain is required"):
+                client.list_artifacts(
+                    group_id="org.example",
+                    artifact_id="artifact",
+                    version="1.0.0",
+                )
+        finally:
+            client.close()

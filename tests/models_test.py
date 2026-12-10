@@ -1373,6 +1373,39 @@ class TestPublishResult:
         assert loaded.coordinates[0].group_id == "org.example"
         assert loaded.coordinates[0].artifact_id == "artifact1"
         assert loaded.coordinates[1].artifact_id == "artifact2"
+
+    def test_save_and_from_file_roundtrip_triage_counts(
+        self, tmp_path: Path
+    ) -> None:
+        """Triage counts survive the round trip."""
+        from slan_cuan.models import MavenCoordinate, PublishResult
+
+        original = PublishResult(
+            pulp_url="https://pulp.example.com",
+            distribution="production",
+            artifacts_uploaded=3,
+            artifacts_skipped=0,
+            coordinates=(
+                MavenCoordinate(
+                    group_id="org.example",
+                    artifact_id="artifact1",
+                    version="1.0.0",
+                ),
+            ),
+            published_at="2026-06-22T12:30:00Z",
+            artifacts_identical=12,
+            artifacts_replaced=4,
+            artifacts_collision_skipped=2,
+        )
+
+        file_path = tmp_path / "publish-result.json"
+        original.save(file_path)
+
+        loaded = PublishResult.from_file(file_path)
+
+        assert loaded.artifacts_identical == 12
+        assert loaded.artifacts_replaced == 4
+        assert loaded.artifacts_collision_skipped == 2
         assert loaded.published_at == original.published_at
 
     def test_from_file_without_pulp_labels(self, tmp_path: Path) -> None:

@@ -7,11 +7,20 @@ import json
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+import click
 import pytest
 from click.testing import CliRunner, Result
 
 from slan_cuan.cli import main
+from slan_cuan.java.publish import (
+    _existing_artifact_sha256,
+    _existing_unit_href,
+    _triage_existing_artifacts,
+    _verify_published_state,
+)
+from slan_cuan.models import MavenArtifact
 from slan_cuan.pulp import (
+    COLLISION_POLICY_ERROR,
     ContentUnit,
     FileContentUnit,
     MavenDistribution,
@@ -81,12 +90,122 @@ def _make_ctx_mock() -> Mock:
     return m
 
 
-def _setup_client_mock(mock_client: Mock) -> None:
+def _verify_rows(artifact_dir: Path):
+    """Rows/digests for every deliverable file, for end-state verification.
+
+    Returns (rows_by_coordinate, sha_by_artifact_href) built from the
+    actual file bytes, mirroring what Pulp holds after a successful
+    publish of the whole deliverable.
+    """
+    repo_root = artifact_dir / "TEST-build-output" / "repository"
+    rows_by_coord: dict[tuple[str, str, str], list[dict[str, object]]] = {}
+    sha_by_href: dict[str, str] = {}
+    for f in sorted(repo_root.rglob("*")):
+        if not f.is_file():
+            continue
+        rel = f.relative_to(repo_root)
+        *group_parts, artifact_id, version, _ = rel.parts
+        coord = (".".join(group_parts), artifact_id, version)
+        href = f"/api/v3/artifacts/pub-{len(sha_by_href)}/"
+        sha_by_href[href] = hashlib.sha256(f.read_bytes()).hexdigest()
+        rows_by_coord.setdefault(coord, []).append(
+            {
+                "pulp_href": (
+                    f"/api/v3/content/maven/artifact/pub-{len(sha_by_href) - 1}/"
+                ),
+                "artifact": href,
+                "group_id": coord[0],
+                "artifact_id": coord[1],
+                "version": coord[2],
+                "filename": f.name,
+            }
+        )
+    return rows_by_coord, sha_by_href
+
+
+def _wire_publish_lifecycle(
+    mock_client: Mock, artifact_dir: Path, mode: str
+) -> None:
+    """Stateful mocks for triage, upload, and end-state verification.
+
+    Modes describe what the repository/domain hold at triage time
+    (repository version 1); after the repository modify (version 2) the
+    repository holds every deliverable file with its local digest,
+    which is exactly what _verify_published_state requires.
+
+    Modes:
+      none               -- nothing exists anywhere (fresh publish)
+      mismatch           -- every file exists with different bytes
+      all-identical      -- every file exists in the repo with the same
+                            bytes (idempotent re-release; no modify)
+      jar-identical      -- only the jar exists in the repo, same bytes
+      jar-identical-domain -- only the jar exists domain-wide (not in
+                            the target repo), same bytes
+    """
+    rows_by_coord, sha_by_href = _verify_rows(artifact_dir)
+    mismatch_href = "/api/v3/artifacts/other/"
+    sha_by_href[mismatch_href] = "0" * 64
+    jar_rows = {
+        coord: [r for r in rows if r["filename"] == "artifact-1.0.0.jar"]
+        for coord, rows in rows_by_coord.items()
+    }
+    state = {"modified": False}
+
+    def _modify(repo, adds, remove_content_unit_hrefs=None):
+        state["modified"] = True
+        return _MODIFY_RESULT
+
+    def _get_resource(href):
+        version = "2" if state["modified"] else "1"
+        return {"latest_version_href": f"{_REPO_HREF}versions/{version}/"}
+
+    def _repo_v1_rows(coord):
+        if mode == "mismatch":
+            return [
+                {**r, "artifact": mismatch_href}
+                for r in rows_by_coord.get(coord, [])
+            ]
+        if mode == "all-identical":
+            return rows_by_coord.get(coord, [])
+        if mode == "jar-identical":
+            return jar_rows.get(coord, [])
+        return []
+
+    def _domain_rows(coord):
+        if mode == "jar-identical-domain":
+            return jar_rows.get(coord, [])
+        return _repo_v1_rows(coord)
+
+    def _list(group_id, artifact_id, version, repository_version_href=None):
+        coord = (group_id, artifact_id, version)
+        if repository_version_href is None:
+            return _domain_rows(coord)
+        if "versions/2/" in repository_version_href:
+            return rows_by_coord.get(coord, [])
+        return _repo_v1_rows(coord)
+
+    mock_client.modify_repository.side_effect = _modify
+    mock_client.get_resource.side_effect = _get_resource
+    mock_client.list_artifacts.side_effect = _list
+    mock_client.get_artifact_sha256.side_effect = lambda href: sha_by_href[href]
+
+
+def _setup_client_mock(
+    mock_client: Mock, artifact_dir: Path | None = None, *, mode: str = "none"
+) -> None:
     """Configure mock client with upload_content, resolve, and modify."""
     mock_client.upload_content.return_value = _CONTENT_UNIT
     mock_client.resolve_repository.return_value = _REPO_HREF
     mock_client.modify_repository.return_value = _MODIFY_RESULT
     mock_client.list_distributions.return_value = (_PREDISCLOSURE_DISTRIBUTION,)
+    # Content triage: no existing content found by default, so every
+    # artifact takes the normal upload path.
+    mock_client.get_resource.return_value = {
+        "latest_version_href": f"{_REPO_HREF}versions/1/"
+    }
+    mock_client.list_artifacts.return_value = []
+    if artifact_dir is not None:
+        _wire_publish_lifecycle(mock_client, artifact_dir, mode)
 
 
 def _rhlw_id(vuln_id: str) -> str:
@@ -375,7 +494,7 @@ def test_publish_skip_associate_uploads_without_modify(
     artifact_dir = create_test_artifact_dir(tmp_path)
     mock_client = _make_ctx_mock()
     mock_client_cls.return_value = mock_client
-    _setup_client_mock(mock_client)
+    _setup_client_mock(mock_client, artifact_dir)
 
     result = CliRunner().invoke(
         main,
@@ -392,8 +511,8 @@ def test_publish_skip_associate_uploads_without_modify(
     mock_client.modify_repository.assert_not_called()
     mock_client.resolve_repository.assert_not_called()
     assert (
-        "Skipping association: 6 content unit(s) uploaded but not added to the "
-        "repository (--skip-associate)"
+        "Skipping association: 6 content unit(s) uploaded or matched but "
+        "not added to the repository (--skip-associate)"
     ) in result.output
     with (artifact_dir / "publish-result.json").open() as f:
         publish_result = json.load(f)
@@ -414,7 +533,7 @@ def test_publish_skip_associate_env_var(
     artifact_dir = create_test_artifact_dir(tmp_path)
     mock_client = _make_ctx_mock()
     mock_client_cls.return_value = mock_client
-    _setup_client_mock(mock_client)
+    _setup_client_mock(mock_client, artifact_dir)
 
     result = CliRunner().invoke(
         main,
@@ -426,6 +545,1082 @@ def test_publish_skip_associate_env_var(
     assert mock_client.modify_repository.call_count == modify_calls
 
 
+def _existing_unit(artifact_href: str) -> dict[str, object]:
+    """Build a list_artifacts result row pointing at an artifact href."""
+    return {
+        "pulp_href": "/api/v3/content/maven/artifact/existing-1/",
+        "artifact": artifact_href,
+        "group_id": "org.example",
+        "artifact_id": "artifact",
+        "version": "1.0.0",
+        "filename": "artifact-1.0.0.jar",
+    }
+
+
+def _all_files_rows(artifact_dir: Path, artifact_href: str):
+    """Rows for every deliverable file, so every artifact mismatches."""
+
+    def _side_effect(
+        group_id, artifact_id, version, repository_version_href=None
+    ):
+        repo_root = artifact_dir / "TEST-build-output" / "repository"
+        rows = []
+        for f in sorted(repo_root.rglob("*")):
+            if f.is_file():
+                rows.append(
+                    {
+                        "pulp_href": (
+                            "/api/v3/content/maven/artifact/"
+                            f"existing-{len(rows)}-/"
+                        ),
+                        "artifact": artifact_href,
+                        "group_id": group_id,
+                        "artifact_id": artifact_id,
+                        "version": version,
+                        "filename": f.name,
+                    }
+                )
+        return rows
+
+    return _side_effect
+
+
+def _jar_sha(tmp_path: Path) -> tuple[Path, str]:
+    """Return the test jar path and its sha256 digest."""
+    jar = (
+        tmp_path
+        / "TEST-build-output"
+        / "repository"
+        / "org"
+        / "example"
+        / "artifact"
+        / "1.0.0"
+        / "artifact-1.0.0.jar"
+    )
+    return jar, hashlib.sha256(jar.read_bytes()).hexdigest()
+
+
+@patch("slan_cuan.java.publish.PulpMavenClient")
+def test_publish_skips_identical_existing_content(
+    mock_client_cls: Mock, tmp_path: Path
+) -> None:
+    """Artifacts already in Pulp with the same digest are not re-uploaded."""
+    artifact_dir = create_test_artifact_dir(tmp_path)
+
+    mock_client = _make_ctx_mock()
+    mock_client_cls.return_value = mock_client
+    _setup_client_mock(mock_client, artifact_dir, mode="jar-identical")
+
+    result = CliRunner().invoke(
+        main,
+        [*_BASIC_PUBLISH_ARGS, "--artifact-dir", str(artifact_dir)],
+    )
+
+    assert result.exit_code == 0, result.output
+    # Only the 5 remaining artifacts are uploaded; the jar is skipped.
+    assert mock_client.upload_content.call_count == 5
+    assert "Existing content: 1 identical (skipped), 0 replaced" in result.output
+    mock_client.modify_repository.assert_called_once()
+    # The replace machinery must never run for identical content.
+    mock_client.replace_content_units.assert_not_called()
+
+
+@patch("slan_cuan.java.publish.PulpMavenClient")
+def test_publish_all_identical_skips_modify(
+    mock_client_cls: Mock, tmp_path: Path
+) -> None:
+    """An all-identical re-release uploads nothing and adds no repo version."""
+    artifact_dir = create_test_artifact_dir(tmp_path)
+
+    mock_client = _make_ctx_mock()
+    mock_client_cls.return_value = mock_client
+    _setup_client_mock(mock_client, artifact_dir, mode="all-identical")
+
+    result = CliRunner().invoke(
+        main,
+        [*_BASIC_PUBLISH_ARGS, "--artifact-dir", str(artifact_dir)],
+    )
+
+    assert result.exit_code == 0, result.output
+    mock_client.upload_content.assert_not_called()
+    # No repository modify at all: everything is already in the repo.
+    mock_client.modify_repository.assert_not_called()
+    # Triage and the closing verification share digest lookups: each of
+    # the 6 units' digests is fetched from Pulp exactly once.
+    assert mock_client.get_artifact_sha256.call_count == 6
+    with (artifact_dir / "publish-result.json").open() as f:
+        publish_result = json.load(f)
+    assert publish_result["content_unit_hrefs"] == []
+    assert publish_result["artifacts_identical"] == 6
+
+
+@patch("slan_cuan.java.publish.PulpMavenClient")
+def test_publish_skip_policy_keeps_published_content(
+    mock_client_cls: Mock, tmp_path: Path
+) -> None:
+    """Collision policy 'skip' keeps published bytes and skips this build's."""
+    artifact_dir = create_test_artifact_dir(tmp_path)
+    mock_client = _make_ctx_mock()
+    mock_client_cls.return_value = mock_client
+    _setup_client_mock(mock_client, artifact_dir, mode="mismatch")
+
+    result = CliRunner().invoke(
+        main,
+        [
+            *_BASIC_PUBLISH_ARGS,
+            "--artifact-dir",
+            str(artifact_dir),
+            "--content-collision-policy",
+            "skip",
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+    # Nothing uploaded: every file collides with different published
+    # bytes, and the policy keeps the published content.
+    mock_client.upload_content.assert_not_called()
+    assert "per content collision policy 'skip'" in result.output
+    assert "6 differing kept per collision policy" in result.output
+    with (artifact_dir / "publish-result.json").open() as f:
+        publish_result = json.load(f)
+    assert publish_result["artifacts_collision_skipped"] == 6
+    assert publish_result["artifacts_uploaded"] == 0
+
+
+@patch("slan_cuan.java.publish.PulpMavenClient")
+def test_publish_associate_only_without_uploads(
+    mock_client_cls: Mock, tmp_path: Path
+) -> None:
+    """Identical units outside the repo are associated with zero uploads."""
+    artifact_dir = create_test_artifact_dir(tmp_path)
+
+    mock_client = _make_ctx_mock()
+    mock_client_cls.return_value = mock_client
+    _setup_client_mock(mock_client, artifact_dir, mode="jar-identical-domain")
+    # The jar's existing domain-wide unit (what the mode wires).
+    rows_by_coord, _ = _verify_rows(artifact_dir)
+    existing = next(
+        r
+        for rows in rows_by_coord.values()
+        for r in rows
+        if r["filename"] == "artifact-1.0.0.jar"
+    )
+    # Make every non-jar file missing on disk so only the jar remains.
+    repo_dir = (
+        artifact_dir
+        / "TEST-build-output"
+        / "repository"
+        / "org"
+        / "example"
+        / "artifact"
+        / "1.0.0"
+    )
+    for f in repo_dir.iterdir():
+        if f.name != "artifact-1.0.0.jar":
+            f.unlink()
+
+    result = CliRunner().invoke(
+        main,
+        [*_BASIC_PUBLISH_ARGS, "--artifact-dir", str(artifact_dir)],
+    )
+
+    assert result.exit_code == 0, result.output
+    mock_client.upload_content.assert_not_called()
+    # The only repository change is associating the existing unit.
+    mock_client.modify_repository.assert_called_once_with(
+        _REPO_HREF, [existing["pulp_href"]]
+    )
+
+
+@patch("slan_cuan.java.publish.PulpMavenClient")
+def test_publish_fails_closed_on_digest_mismatch(
+    mock_client_cls: Mock, tmp_path: Path
+) -> None:
+    """A digest mismatch under default policy 'error' fails the publish."""
+    artifact_dir = create_test_artifact_dir(tmp_path)
+    mock_client = _make_ctx_mock()
+    mock_client_cls.return_value = mock_client
+    _setup_client_mock(mock_client, artifact_dir, mode="mismatch")
+
+    result = CliRunner().invoke(
+        main,
+        [*_BASIC_PUBLISH_ARGS, "--artifact-dir", str(artifact_dir)],
+    )
+
+    assert result.exit_code != 0
+    assert "content collision policy is 'error'" in result.output
+    # Nothing is uploaded or deleted when the mismatch is refused.
+    mock_client.upload_content.assert_not_called()
+    mock_client.modify_repository.assert_not_called()
+    mock_client.replace_content_units.assert_not_called()
+
+
+@patch("slan_cuan.java.publish.PulpMavenClient")
+def test_publish_replaces_mismatched_content_when_allowed(
+    mock_client_cls: Mock, tmp_path: Path
+) -> None:
+    """With policy 'replace' the old units are removed and re-uploaded."""
+    artifact_dir = create_test_artifact_dir(tmp_path)
+    mock_client = _make_ctx_mock()
+    mock_client_cls.return_value = mock_client
+    _setup_client_mock(mock_client, artifact_dir, mode="mismatch")
+    result = CliRunner().invoke(
+        main,
+        [
+            *_BASIC_PUBLISH_ARGS,
+            "--artifact-dir",
+            str(artifact_dir),
+            "--content-collision-policy",
+            "replace",
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+    # All 6 artifacts are uploaded after the batched replace.
+    assert mock_client.upload_content.call_count == 6
+    assert "Existing content: 0 identical (skipped), 6 replaced" in result.output
+    # The replace dance is delegated to the shared client method
+    # (unit-tested in tests/pulp/clients/base_test.py); it must receive
+    # all six old unit hrefs in one batch, before the uploads, and the
+    # only direct modify is the final add.
+    replace_call = mock_client.replace_content_units.call_args
+    assert replace_call.args[0] == _REPO_HREF
+    assert len(replace_call.args[1]) == 6
+    # The replace must happen before any upload of the new bytes.
+    order = [
+        name
+        for name, _, _ in mock_client.mock_calls
+        if name in {"replace_content_units", "upload_content"}
+    ]
+    assert order[0] == "replace_content_units"
+    assert order.count("upload_content") == 6
+    mock_client.modify_repository.assert_called_once()
+    add_call = mock_client.modify_repository.call_args
+    assert add_call.args[0] == _REPO_HREF
+    assert len(add_call.args[1]) == 6
+
+
+@patch("slan_cuan.java.publish.PulpMavenClient")
+def test_publish_replace_fails_when_unit_survives_cleanup(
+    mock_client_cls: Mock, tmp_path: Path
+) -> None:
+    """A unit held elsewhere must fail the publish, not re-add stale bytes."""
+    artifact_dir = create_test_artifact_dir(tmp_path)
+    mock_client = _make_ctx_mock()
+    mock_client_cls.return_value = mock_client
+    _setup_client_mock(mock_client, artifact_dir, mode="mismatch")
+    mock_client.replace_content_units.side_effect = PulpError(
+        message="Content unit X still exists after orphan cleanup",
+        status_code=0,
+        response_body="",
+    )
+
+    result = CliRunner().invoke(
+        main,
+        [
+            *_BASIC_PUBLISH_ARGS,
+            "--artifact-dir",
+            str(artifact_dir),
+            "--content-collision-policy",
+            "replace",
+        ],
+    )
+
+    assert result.exit_code != 0
+    assert "still exists after orphan cleanup" in result.output
+    mock_client.upload_content.assert_not_called()
+
+
+@patch("slan_cuan.java.publish.PulpMavenClient")
+def test_publish_fails_closed_on_mismatch_outside_target_repo(
+    mock_client_cls: Mock, tmp_path: Path
+) -> None:
+    """A mismatching unit not in the target repo cannot be auto-replaced."""
+    artifact_dir = create_test_artifact_dir(tmp_path)
+    mock_client = _make_ctx_mock()
+    mock_client_cls.return_value = mock_client
+    _setup_client_mock(mock_client, artifact_dir)
+    existing = _existing_unit("/api/v3/artifacts/other/")
+
+    def _scopes(group_id, artifact_id, version, repository_version_href=None):
+        # Domain-wide listing finds the unit; the target repo does not.
+        return [existing] if repository_version_href is None else []
+
+    mock_client.list_artifacts.side_effect = _scopes
+    mock_client.get_artifact_sha256.return_value = "0" * 64
+
+    result = CliRunner().invoke(
+        main,
+        [
+            *_BASIC_PUBLISH_ARGS,
+            "--artifact-dir",
+            str(artifact_dir),
+            "--content-collision-policy",
+            "replace",
+        ],
+    )
+
+    assert result.exit_code != 0
+    assert "not in the target repository" in result.output
+    mock_client.upload_content.assert_not_called()
+
+
+@patch("slan_cuan.java.publish.PulpMavenClient")
+def test_publish_skip_associate_fails_closed_on_mismatch(
+    mock_client_cls: Mock, tmp_path: Path
+) -> None:
+    """--skip-associate still triages domain-wide and fails closed on mismatch."""
+    artifact_dir = create_test_artifact_dir(tmp_path)
+    mock_client = _make_ctx_mock()
+    mock_client_cls.return_value = mock_client
+    _setup_client_mock(mock_client, artifact_dir)
+    mock_client.list_artifacts.side_effect = _all_files_rows(
+        artifact_dir, "/api/v3/artifacts/other/"
+    )
+    mock_client.get_artifact_sha256.return_value = "0" * 64
+
+    result = CliRunner().invoke(
+        main,
+        [
+            *_BASIC_PUBLISH_ARGS,
+            "--artifact-dir",
+            str(artifact_dir),
+            "--skip-associate",
+        ],
+    )
+
+    assert result.exit_code != 0
+    assert "differs from this build" in result.output
+    mock_client.upload_content.assert_not_called()
+
+
+@pytest.mark.parametrize("policy", ["replace", "skip"])
+@patch("slan_cuan.java.publish.PulpMavenClient")
+def test_publish_rejects_skip_associate_with_non_error_policy(
+    mock_client_cls: Mock, tmp_path: Path, policy: str
+) -> None:
+    """--skip-associate cannot be combined with replace or skip policies."""
+    artifact_dir = create_test_artifact_dir(tmp_path)
+    mock_client = _make_ctx_mock()
+    mock_client_cls.return_value = mock_client
+
+    result = CliRunner().invoke(
+        main,
+        [
+            *_BASIC_PUBLISH_ARGS,
+            "--artifact-dir",
+            str(artifact_dir),
+            "--skip-associate",
+            "--content-collision-policy",
+            policy,
+        ],
+    )
+
+    assert result.exit_code != 0
+    assert "cannot be combined" in result.output
+
+
+@patch("slan_cuan.java.publish.PulpMavenClient")
+def test_publish_collision_policy_env_var(
+    mock_client_cls: Mock, tmp_path: Path
+) -> None:
+    """SLAN_CUAN_PUBLISH_CONTENT_COLLISION_POLICY selects the policy."""
+    artifact_dir = create_test_artifact_dir(tmp_path)
+    mock_client = _make_ctx_mock()
+    mock_client_cls.return_value = mock_client
+    _setup_client_mock(mock_client, artifact_dir, mode="mismatch")
+
+    result = CliRunner().invoke(
+        main,
+        [*_BASIC_PUBLISH_ARGS, "--artifact-dir", str(artifact_dir)],
+        env={"SLAN_CUAN_PUBLISH_CONTENT_COLLISION_POLICY": "replace"},
+    )
+
+    assert result.exit_code == 0, result.output
+    assert "6 replaced" in result.output
+    assert "(6 replaced)" in result.output
+
+
+@patch("slan_cuan.java.publish.PulpMavenClient")
+def test_publish_503_on_replaced_artifact_fails(
+    mock_client_cls: Mock, tmp_path: Path
+) -> None:
+    """A 503 while re-uploading replaced content must fail, not continue."""
+    artifact_dir = create_test_artifact_dir(tmp_path)
+    mock_client = _make_ctx_mock()
+    mock_client_cls.return_value = mock_client
+    _setup_client_mock(mock_client, artifact_dir)
+    mock_client.list_artifacts.side_effect = _all_files_rows(
+        artifact_dir, "/api/v3/artifacts/other/"
+    )
+    mock_client.get_artifact_sha256.return_value = "0" * 64
+    mock_client.get_resource.return_value = {
+        "latest_version_href": f"{_REPO_HREF}versions/1/"
+    }
+    mock_client.upload_content.side_effect = PulpError(
+        message="Service unavailable", status_code=503, response_body=""
+    )
+
+    result = CliRunner().invoke(
+        main,
+        [
+            *_BASIC_PUBLISH_ARGS,
+            "--artifact-dir",
+            str(artifact_dir),
+            "--content-collision-policy",
+            "replace",
+        ],
+    )
+
+    assert result.exit_code != 0
+    assert "Service unavailable" in result.output
+
+
+def _triage_artifact(tmp_path: Path, sha256_field: str | None) -> MavenArtifact:
+    """Build a MavenArtifact whose sidecar sha256 may be stale."""
+    jar, _ = _jar_sha(tmp_path)
+    return MavenArtifact(
+        relative_path="org/example/artifact/1.0.0/artifact-1.0.0.jar",
+        file_path=jar,
+        group_id="org.example",
+        artifact_id="artifact",
+        version="1.0.0",
+        classifier=None,
+        extension="jar",
+        md5=None,
+        sha1=None,
+        sha256=sha256_field,
+    )
+
+
+@patch("slan_cuan.java.publish.PulpMavenClient")
+def test_triage_ignores_stale_sidecar_digest(
+    mock_client_cls: Mock, tmp_path: Path
+) -> None:
+    """The local digest comes from file bytes, not the sidecar field.
+
+    inject-sboms replaces SBOM files without regenerating their
+    checksum sidecars, so trusting MavenArtifact.sha256 could make a
+    corrected SBOM look identical to the stale one in Pulp.
+    """
+    create_test_artifact_dir(tmp_path)
+    _, jar_sha = _jar_sha(tmp_path)
+    mock_client = mock_client_cls.return_value
+    mock_client.get_resource.return_value = {
+        "latest_version_href": f"{_REPO_HREF}versions/1/"
+    }
+    mock_client.list_artifacts.return_value = [
+        _existing_unit("/api/v3/artifacts/same/")
+    ]
+    mock_client.get_artifact_sha256.return_value = jar_sha
+
+    # Sidecar field deliberately stale (old digest from before the file
+    # was replaced); the file bytes match what is in Pulp.
+    artifact = _triage_artifact(tmp_path, sha256_field="f" * 64)
+    result = _triage_existing_artifacts(
+        mock_client,
+        _REPO_HREF,
+        [artifact],
+        COLLISION_POLICY_ERROR,
+        verbose=True,
+    )
+
+    # Identical per file bytes: skipped, not a mismatch.
+    assert result.identical == 1
+    assert result.replaced == 0
+    assert result.to_upload == []
+
+
+@patch("slan_cuan.java.publish.PulpMavenClient")
+def test_triage_stale_sidecar_digest_detected_as_mismatch(
+    mock_client_cls: Mock, tmp_path: Path
+) -> None:
+    """A replaced file whose sidecar matches Pulp is still detected as changed."""
+    create_test_artifact_dir(tmp_path)
+    _, jar_sha = _jar_sha(tmp_path)
+    mock_client = mock_client_cls.return_value
+    mock_client.get_resource.return_value = {
+        "latest_version_href": f"{_REPO_HREF}versions/1/"
+    }
+    mock_client.list_artifacts.return_value = [
+        _existing_unit("/api/v3/artifacts/same/")
+    ]
+    # Pulp has the OLD digest; the sidecar still claims it; the file
+    # bytes are the NEW corrected content.
+    mock_client.get_artifact_sha256.return_value = "0" * 64
+
+    artifact = _triage_artifact(tmp_path, sha256_field="0" * 64)
+    with pytest.raises(click.ClickException) as excinfo:
+        _triage_existing_artifacts(
+            mock_client,
+            _REPO_HREF,
+            [artifact],
+            COLLISION_POLICY_ERROR,
+            verbose=False,
+        )
+    assert "content collision policy is 'error'" in excinfo.value.message
+
+
+@patch("slan_cuan.java.publish.PulpMavenClient")
+def test_publish_metadata_only_skips_triage(
+    mock_client_cls: Mock, tmp_path: Path
+) -> None:
+    """A metadata-only publish skips triage but still uploads cleanly."""
+    artifact_dir = create_test_artifact_dir(tmp_path, include_metadata=True)
+    # Remove every non-metadata file.
+    repo_dir = (
+        artifact_dir
+        / "TEST-build-output"
+        / "repository"
+        / "org"
+        / "example"
+        / "artifact"
+        / "1.0.0"
+    )
+    for f in repo_dir.iterdir():
+        if not f.name.startswith("maven-metadata"):
+            f.unlink()
+
+    mock_client = _make_ctx_mock()
+    mock_client_cls.return_value = mock_client
+    _setup_client_mock(mock_client, artifact_dir)
+    mock_client.upload_metadata.return_value = _CONTENT_UNIT
+
+    result = CliRunner().invoke(
+        main,
+        [*_BASIC_PUBLISH_ARGS, "--artifact-dir", str(artifact_dir)],
+    )
+
+    assert result.exit_code == 0, result.output
+    mock_client.list_artifacts.assert_not_called()
+    assert mock_client.upload_metadata.call_count >= 1
+
+
+@patch("slan_cuan.java.publish.PulpMavenClient")
+def test_publish_empty_build_skips_triage(
+    mock_client_cls: Mock, tmp_path: Path
+) -> None:
+    """A publish with zero discovered artifacts skips triage cleanly."""
+    artifact_dir = create_test_artifact_dir(tmp_path)
+    for f in (artifact_dir / "TEST-build-output" / "repository").rglob("*"):
+        if f.is_file():
+            f.unlink()
+
+    mock_client = _make_ctx_mock()
+    mock_client_cls.return_value = mock_client
+    _setup_client_mock(mock_client, artifact_dir)
+
+    result = CliRunner().invoke(
+        main,
+        [*_BASIC_PUBLISH_ARGS, "--artifact-dir", str(artifact_dir)],
+    )
+
+    # The publish completes (nothing to upload) without crashing.
+    assert result.exit_code == 0, result.output
+    mock_client.list_artifacts.assert_not_called()
+    mock_client.upload_content.assert_not_called()
+
+
+@patch("slan_cuan.java.publish.PulpMavenClient")
+def test_publish_multi_gav_build(mock_client_cls: Mock, tmp_path: Path) -> None:
+    """A build with multiple GAV coordinates triages and uploads cleanly."""
+    artifact_dir = create_test_artifact_dir(tmp_path)
+    # Add a second coordinate (multi-module build).
+    second = (
+        artifact_dir
+        / "TEST-build-output"
+        / "repository"
+        / "org"
+        / "example"
+        / "other"
+        / "2.0.0"
+    )
+    second.mkdir(parents=True)
+    (second / "other-2.0.0.jar").write_text("other jar")
+    (second / "other-2.0.0.pom").write_text("<project/>")
+
+    mock_client = _make_ctx_mock()
+    mock_client_cls.return_value = mock_client
+    _setup_client_mock(mock_client, artifact_dir)
+
+    result = CliRunner().invoke(
+        main,
+        [*_BASIC_PUBLISH_ARGS, "--artifact-dir", str(artifact_dir)],
+    )
+
+    assert result.exit_code == 0, result.output
+    # 6 artifacts for the first coordinate + 2 for the second.
+    assert mock_client.upload_content.call_count == 8
+    # Triage: one domain-wide + one repo-scoped lookup per
+    # coordinate; verification: one more per coordinate.
+    assert mock_client.list_artifacts.call_count == 6
+
+
+@patch("slan_cuan.java.publish.PulpMavenClient")
+def test_publish_replace_failure_fails_publish(
+    mock_client_cls: Mock, tmp_path: Path
+) -> None:
+    """Any failure inside the replace dance fails the publish closed."""
+    artifact_dir = create_test_artifact_dir(tmp_path)
+    mock_client = _make_ctx_mock()
+    mock_client_cls.return_value = mock_client
+    _setup_client_mock(mock_client, artifact_dir, mode="mismatch")
+    mock_client.replace_content_units.side_effect = PulpError(
+        message="server error", status_code=500, response_body=""
+    )
+
+    result = CliRunner().invoke(
+        main,
+        [
+            *_BASIC_PUBLISH_ARGS,
+            "--artifact-dir",
+            str(artifact_dir),
+            "--content-collision-policy",
+            "replace",
+        ],
+    )
+
+    assert result.exit_code != 0
+    assert "server error" in result.output
+    mock_client.upload_content.assert_not_called()
+
+
+@patch("slan_cuan.java.publish.PulpMavenClient")
+def test_publish_associates_identical_unit_outside_target_repo(
+    mock_client_cls: Mock, tmp_path: Path
+) -> None:
+    """An identical unit not yet in the repo is associated, not re-uploaded."""
+    artifact_dir = create_test_artifact_dir(tmp_path)
+
+    mock_client = _make_ctx_mock()
+    mock_client_cls.return_value = mock_client
+    _setup_client_mock(mock_client, artifact_dir, mode="jar-identical-domain")
+    # The jar's existing domain-wide unit (what the mode wires).
+    rows_by_coord, _ = _verify_rows(artifact_dir)
+    existing = next(
+        r
+        for rows in rows_by_coord.values()
+        for r in rows
+        if r["filename"] == "artifact-1.0.0.jar"
+    )
+
+    result = CliRunner().invoke(
+        main,
+        [*_BASIC_PUBLISH_ARGS, "--artifact-dir", str(artifact_dir)],
+    )
+
+    assert result.exit_code == 0, result.output
+    assert "associating existing unit" in result.output
+    assert mock_client.upload_content.call_count == 5
+    # The existing unit's href is part of the repository modify.
+    add_call = mock_client.modify_repository.call_args
+    assert existing["pulp_href"] in add_call.args[1]
+
+
+@patch("slan_cuan.java.publish.PulpMavenClient")
+def test_publish_skip_associate_records_identical_unit(
+    mock_client_cls: Mock, tmp_path: Path
+) -> None:
+    """--skip-associate records an identical existing unit for the batch step."""
+    artifact_dir = create_test_artifact_dir(tmp_path)
+
+    mock_client = _make_ctx_mock()
+    mock_client_cls.return_value = mock_client
+    _setup_client_mock(mock_client, artifact_dir, mode="jar-identical-domain")
+    # The jar's existing domain-wide unit (what the mode wires).
+    rows_by_coord, _ = _verify_rows(artifact_dir)
+    existing = next(
+        r
+        for rows in rows_by_coord.values()
+        for r in rows
+        if r["filename"] == "artifact-1.0.0.jar"
+    )
+
+    result = CliRunner().invoke(
+        main,
+        [
+            *_BASIC_PUBLISH_ARGS,
+            "--artifact-dir",
+            str(artifact_dir),
+            "--skip-associate",
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+    assert "recording existing unit" in result.output
+    assert mock_client.upload_content.call_count == 5
+    mock_client.modify_repository.assert_not_called()
+    with (artifact_dir / "publish-result.json").open() as f:
+        publish_result = json.load(f)
+    # The batch-associate step gets the existing unit's href.
+    assert existing["pulp_href"] in publish_result["content_unit_hrefs"]
+
+
+@patch("slan_cuan.java.publish.PulpMavenClient")
+def test_publish_fails_when_upload_returns_replaced_unit(
+    mock_client_cls: Mock, tmp_path: Path
+) -> None:
+    """A re-upload deduplicated to a replaced unit fails, not re-adds it."""
+    artifact_dir = create_test_artifact_dir(tmp_path)
+    mock_client = _make_ctx_mock()
+    mock_client_cls.return_value = mock_client
+    _setup_client_mock(mock_client, artifact_dir)
+    # The existing (mismatched) unit has the same href the upload
+    # endpoint will return for the "new" content.
+    mock_client.list_artifacts.side_effect = _all_files_rows(
+        artifact_dir, "/api/v3/artifacts/other/"
+    )
+    mock_client.get_artifact_sha256.return_value = "0" * 64
+
+    stale_unit = ContentUnit(
+        pulp_href="/api/v3/content/maven/artifact/existing-0-/",
+        relative_path="org/example/artifact/1.0.0/artifact-1.0.0.jar",
+        group_id="org.example",
+        artifact_id="artifact",
+        version="1.0.0",
+        filename="artifact-1.0.0.jar",
+    )
+    mock_client.upload_content.return_value = stale_unit
+
+    result = CliRunner().invoke(
+        main,
+        [
+            *_BASIC_PUBLISH_ARGS,
+            "--artifact-dir",
+            str(artifact_dir),
+            "--content-collision-policy",
+            "replace",
+        ],
+    )
+
+    assert result.exit_code != 0
+    assert "returned replaced content unit" in result.output
+
+
+@patch("slan_cuan.java.publish.PulpMavenClient")
+def test_publish_dry_run_reports_content_collision_policy(
+    mock_client_cls: Mock, tmp_path: Path
+) -> None:
+    """The dry run reports non-default content collision policy."""
+    artifact_dir = create_test_artifact_dir(tmp_path)
+    mock_client = _make_ctx_mock()
+    mock_client_cls.return_value = mock_client
+    _setup_client_mock(mock_client, artifact_dir)
+
+    result = CliRunner().invoke(
+        main,
+        [
+            "--dry-run",
+            *_BASIC_PUBLISH_ARGS,
+            "--artifact-dir",
+            str(artifact_dir),
+            "--content-collision-policy",
+            "replace",
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+    assert "dry-run: content collision policy 'replace'" in result.output
+
+
+@patch("slan_cuan.java.publish.PulpMavenClient")
+def test_publish_skip_policy_mixed_build_verifies_uploaded_files(
+    mock_client_cls: Mock, tmp_path: Path
+) -> None:
+    """Under policy 'skip', kept files bypass verify while uploads verify."""
+    artifact_dir = create_test_artifact_dir(tmp_path)
+    mock_client = _make_ctx_mock()
+    mock_client_cls.return_value = mock_client
+    _setup_client_mock(mock_client, artifact_dir)
+
+    rows_by_coord, sha_by_href = _verify_rows(artifact_dir)
+    jar_unit = next(
+        r
+        for rows in rows_by_coord.values()
+        for r in rows
+        if r["filename"] == "artifact-1.0.0.jar"
+    )
+    stale_jar_href = "/api/v3/artifacts/other/"
+    sha_by_href[stale_jar_href] = "0" * 64
+    state = {"modified": False}
+
+    def _modify(repo, adds, remove_content_unit_hrefs=None):
+        state["modified"] = True
+        return _MODIFY_RESULT
+
+    def _get_resource(href):
+        version = "2" if state["modified"] else "1"
+        return {"latest_version_href": f"{_REPO_HREF}versions/{version}/"}
+
+    def _list(group_id, artifact_id, version, repository_version_href=None):
+        coord = (group_id, artifact_id, version)
+        if repository_version_href and "versions/2/" in repository_version_href:
+            # Published repo still holds stale jar bytes, plus the 5
+            # newly uploaded files.
+            return [
+                {**r, "artifact": stale_jar_href}
+                if r["filename"] == "artifact-1.0.0.jar"
+                else r
+                for r in rows_by_coord.get(coord, [])
+            ]
+        return [{**jar_unit, "artifact": stale_jar_href}]
+
+    mock_client.modify_repository.side_effect = _modify
+    mock_client.get_resource.side_effect = _get_resource
+    mock_client.list_artifacts.side_effect = _list
+    mock_client.get_artifact_sha256.side_effect = lambda href: sha_by_href[href]
+
+    result = CliRunner().invoke(
+        main,
+        [
+            *_BASIC_PUBLISH_ARGS,
+            "--artifact-dir",
+            str(artifact_dir),
+            "--content-collision-policy",
+            "skip",
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+    assert mock_client.upload_content.call_count == 5
+    assert "(1 collision-skipped)" in result.output
+
+
+def test_verify_published_state_distinguishes_same_filename_across_gavs(
+    tmp_path: Path,
+) -> None:
+    """Two GAVs sharing a filename are verified against their own bytes."""
+    foo_file = tmp_path / "org" / "foo" / "common" / "1.0.0" / "common-1.0.0.jar"
+    bar_file = tmp_path / "org" / "bar" / "common" / "1.0.0" / "common-1.0.0.jar"
+    foo_file.parent.mkdir(parents=True)
+    bar_file.parent.mkdir(parents=True)
+    foo_file.write_bytes(b"foo bytes")
+    bar_file.write_bytes(b"bar bytes")
+    foo_sha = hashlib.sha256(b"foo bytes").hexdigest()
+    bar_sha = hashlib.sha256(b"bar bytes").hexdigest()
+
+    artifacts = [
+        MavenArtifact(
+            relative_path="org/foo/common/1.0.0/common-1.0.0.jar",
+            file_path=foo_file,
+            group_id="org.foo",
+            artifact_id="common",
+            version="1.0.0",
+            classifier=None,
+            extension="jar",
+            md5=None,
+            sha1=None,
+            sha256=None,
+        ),
+        MavenArtifact(
+            relative_path="org/bar/common/1.0.0/common-1.0.0.jar",
+            file_path=bar_file,
+            group_id="org.bar",
+            artifact_id="common",
+            version="1.0.0",
+            classifier=None,
+            extension="jar",
+            md5=None,
+            sha1=None,
+            sha256=None,
+        ),
+    ]
+
+    mock_client = Mock()
+    mock_client.get_resource.return_value = {
+        "latest_version_href": f"{_REPO_HREF}versions/2/"
+    }
+
+    def _list(group_id, artifact_id, version, repository_version_href=None):
+        href = (
+            "/api/v3/artifacts/foo/"
+            if group_id == "org.foo"
+            else "/api/v3/artifacts/bar/"
+        )
+        return [
+            {
+                "pulp_href": f"/api/v3/content/maven/artifact/{group_id}/",
+                "artifact": href,
+                "filename": "common-1.0.0.jar",
+            }
+        ]
+
+    mock_client.list_artifacts.side_effect = _list
+    mock_client.get_artifact_sha256.side_effect = lambda h: (
+        foo_sha if h == "/api/v3/artifacts/foo/" else bar_sha
+    )
+
+    # Healthy publish: each coordinate matches its own bytes.
+    _verify_published_state(mock_client, _REPO_HREF, artifacts)
+
+    # Swapped bytes: org.foo holds bar's bytes -> must fail closed.
+    mock_client.get_artifact_sha256.side_effect = lambda h: bar_sha
+    with pytest.raises(click.ClickException) as excinfo:
+        _verify_published_state(mock_client, _REPO_HREF, artifacts)
+    assert "org/foo/common/1.0.0/common-1.0.0.jar" in excinfo.value.message
+
+
+def test_verify_published_state_failure_paths(tmp_path: Path) -> None:
+    """_verify_published_state handles empty, missing, duplicate, mismatch."""
+    create_test_artifact_dir(tmp_path)
+    artifact = _triage_artifact(tmp_path, sha256_field=None)
+    mock_client = Mock()
+
+    # Empty artifact list skips repository lookup entirely.
+    _verify_published_state(mock_client, _REPO_HREF, [])
+    mock_client.get_resource.assert_not_called()
+
+    # Missing latest_version_href fails closed.
+    mock_client.get_resource.return_value = {}
+    with pytest.raises(click.ClickException, match="no latest_version_href"):
+        _verify_published_state(mock_client, _REPO_HREF, [artifact])
+
+    mock_client.get_resource.return_value = {
+        "latest_version_href": f"{_REPO_HREF}versions/2/"
+    }
+
+    # Missing unit (0 matches).
+    mock_client.list_artifacts.return_value = []
+    with pytest.raises(click.ClickException, match="found 0"):
+        _verify_published_state(mock_client, _REPO_HREF, [artifact])
+
+    # Duplicate units (2 matches).
+    unit = _existing_unit("/api/v3/artifacts/a/")
+    mock_client.list_artifacts.return_value = [unit, unit]
+    with pytest.raises(click.ClickException, match="found 2"):
+        _verify_published_state(mock_client, _REPO_HREF, [artifact])
+
+    # Digest mismatch (concurrent race).
+    mock_client.list_artifacts.return_value = [unit]
+    mock_client.get_artifact_sha256.return_value = "0" * 64
+    with pytest.raises(click.ClickException, match="Pulp serves"):
+        _verify_published_state(mock_client, _REPO_HREF, [artifact])
+
+
+def test_triage_failure_and_helper_paths(tmp_path: Path) -> None:
+    """Triage validates policy, missing version, duplicates, and hrefs."""
+    create_test_artifact_dir(tmp_path)
+    artifact = _triage_artifact(tmp_path, sha256_field=None)
+    mock_client = Mock()
+
+    with pytest.raises(ValueError, match="Invalid content collision policy"):
+        _triage_existing_artifacts(
+            mock_client, _REPO_HREF, [artifact], "bogus", verbose=False
+        )
+
+    mock_client.get_resource.return_value = {}
+    with pytest.raises(click.ClickException, match="no latest_version_href"):
+        _triage_existing_artifacts(
+            mock_client,
+            _REPO_HREF,
+            [artifact],
+            COLLISION_POLICY_ERROR,
+            verbose=False,
+        )
+
+    # Duplicate domain rows fail closed.
+    mock_client.get_resource.return_value = {
+        "latest_version_href": f"{_REPO_HREF}versions/1/"
+    }
+    unit_a = {
+        **_existing_unit("/api/v3/artifacts/a/"),
+        "pulp_href": "/api/v3/content/maven/artifact/a/",
+    }
+    unit_b = {
+        **_existing_unit("/api/v3/artifacts/b/"),
+        "pulp_href": "/api/v3/content/maven/artifact/b/",
+    }
+    mock_client.list_artifacts.side_effect = [
+        [unit_a, unit_b],
+        [unit_a],
+    ]
+    with pytest.raises(click.ClickException, match="Expected at most 1"):
+        _triage_existing_artifacts(
+            mock_client,
+            _REPO_HREF,
+            [artifact],
+            COLLISION_POLICY_ERROR,
+            verbose=False,
+        )
+
+    # Duplicate target-repo rows also fail closed.
+    mock_client.list_artifacts.side_effect = [
+        [unit_a],
+        [unit_a, unit_b],
+    ]
+    with pytest.raises(click.ClickException, match="Expected at most 1"):
+        _triage_existing_artifacts(
+            mock_client,
+            _REPO_HREF,
+            [artifact],
+            COLLISION_POLICY_ERROR,
+            verbose=False,
+        )
+
+    # Divergent domain vs repo units fail closed.
+    mock_client.list_artifacts.side_effect = [[unit_a], [unit_b]]
+    with pytest.raises(click.ClickException, match="Conflicting Maven content"):
+        _triage_existing_artifacts(
+            mock_client,
+            _REPO_HREF,
+            [artifact],
+            COLLISION_POLICY_ERROR,
+            verbose=False,
+        )
+
+    # _existing_unit_href rejects missing/non-string pulp_href.
+    with pytest.raises(click.ClickException, match="has no pulp_href"):
+        _existing_unit_href({"filename": "a.jar"}, "a.jar")
+
+    # _existing_artifact_sha256 falls back to get_resource when artifact omitted.
+    mock_client.reset_mock()
+    mock_client.get_resource.return_value = {"artifact": "/api/v3/artifacts/z/"}
+    mock_client.get_artifact_sha256.return_value = "deadbeef"
+    assert (
+        _existing_artifact_sha256(
+            mock_client, {"pulp_href": "/api/v3/content/maven/artifact/z/"}
+        )
+        == "deadbeef"
+    )
+    mock_client.get_resource.assert_called_once_with(
+        "/api/v3/content/maven/artifact/z/"
+    )
+
+    with pytest.raises(click.ClickException, match="has no pulp_href"):
+        _existing_artifact_sha256(mock_client, {})
+
+    mock_client.get_resource.return_value = {}
+    with pytest.raises(click.ClickException, match="no artifact href"):
+        _existing_artifact_sha256(
+            mock_client, {"pulp_href": "/api/v3/content/maven/artifact/z/"}
+        )
+
+
+@patch("slan_cuan.java.publish.PulpMavenClient")
+def test_existing_artifact_sha256_caches_by_artifact_href(
+    mock_client_cls: Mock, tmp_path: Path
+) -> None:
+    """The sha256 cache avoids re-fetching an artifact's digest."""
+    mock_client = mock_client_cls.return_value
+    mock_client.get_artifact_sha256.return_value = "abc123"
+    existing = {"artifact": "/api/v3/artifacts/same/"}
+
+    cache: dict[str, str] = {}
+    assert _existing_artifact_sha256(mock_client, existing, cache) == "abc123"
+    assert _existing_artifact_sha256(mock_client, existing, cache) == "abc123"
+
+    # One fetch for the resolution plus one for the digest, then cache
+    # hits; get_resource is only used when 'artifact' is missing.
+    mock_client.get_artifact_sha256.assert_called_once_with(
+        "/api/v3/artifacts/same/"
+    )
+    assert cache == {"/api/v3/artifacts/same/": "abc123"}
+
+    # Without a cache the lookup is not memoized.
+    _existing_artifact_sha256(mock_client, existing)
+    assert mock_client.get_artifact_sha256.call_count == 2
+
+
 @patch("slan_cuan.java.publish.PulpMavenClient")
 def test_publish_successful_upload(mock_client_cls: Mock, tmp_path: Path) -> None:
     """Mock client, verify upload_content and modify_repository."""
@@ -433,7 +1628,7 @@ def test_publish_successful_upload(mock_client_cls: Mock, tmp_path: Path) -> Non
 
     mock_client = _make_ctx_mock()
     mock_client_cls.return_value = mock_client
-    _setup_client_mock(mock_client)
+    _setup_client_mock(mock_client, artifact_dir)
 
     runner = CliRunner()
     result = runner.invoke(
@@ -504,7 +1699,7 @@ def test_publish_routes_metadata_to_upload_metadata(
 
     mock_client = _make_ctx_mock()
     mock_client_cls.return_value = mock_client
-    _setup_client_mock(mock_client)
+    _setup_client_mock(mock_client, artifact_dir)
     mock_client.upload_metadata = Mock(return_value=_CONTENT_UNIT)
 
     runner = CliRunner()
@@ -589,8 +1784,9 @@ def test_publish_routes_metadata_checksums(
 
     mock_client = _make_ctx_mock()
     mock_client_cls.return_value = mock_client
-    _setup_client_mock(mock_client)
     mock_client.upload_metadata = Mock(return_value=_CONTENT_UNIT)
+
+    _setup_client_mock(mock_client, tmp_path)
 
     runner = CliRunner()
     result = runner.invoke(
@@ -640,7 +1836,7 @@ def test_publish_env_var_precedence(tmp_path: Path) -> None:
     with patch("slan_cuan.java.publish.PulpMavenClient") as mock_client_cls:
         mock_client = _make_ctx_mock()
         mock_client_cls.return_value = mock_client
-        _setup_client_mock(mock_client)
+        _setup_client_mock(mock_client, artifact_dir)
 
         result = runner.invoke(
             main,
@@ -670,7 +1866,7 @@ def test_publish_verbose_mode(mock_client_cls: Mock, tmp_path: Path) -> None:
 
     mock_client = _make_ctx_mock()
     mock_client_cls.return_value = mock_client
-    _setup_client_mock(mock_client)
+    _setup_client_mock(mock_client, artifact_dir)
 
     runner = CliRunner()
     result = runner.invoke(
@@ -716,6 +1912,7 @@ def test_publish_pulp_error_handling(
 
     mock_client = _make_ctx_mock()
     mock_client_cls.return_value = mock_client
+    _setup_client_mock(mock_client, artifact_dir)
     mock_client.upload_content.side_effect = PulpError(
         message="Content upload failed",
         status_code=400,
@@ -748,12 +1945,11 @@ def test_publish_pulp_error_handling(
 
 
 @patch("slan_cuan.java.publish.PulpMavenClient")
-def test_publish_503_is_reported_and_skipped(
-    mock_client_cls: Mock, tmp_path: Path
-) -> None:
-    """A recoverable upload 503 is reported while other artifacts continue."""
+def test_publish_503_fails_publish(mock_client_cls: Mock, tmp_path: Path) -> None:
+    """An upload 503 fails the publish; no green run with missing content."""
     artifact_dir = create_test_artifact_dir(tmp_path)
     mock_client = _make_ctx_mock()
+    _setup_client_mock(mock_client, artifact_dir)
     mock_client_cls.return_value = mock_client
     mock_client.upload_content.side_effect = PulpError(
         message="Metadata upload failed", status_code=503, response_body=""
@@ -786,10 +1982,8 @@ def test_publish_503_is_reported_and_skipped(
         ],
     )
 
-    assert result.exit_code == 0
-    assert "recoverable HTTP 503" in result.output
-    assert "skipping" not in result.output
-    assert "0 artifact(s) uploaded" in result.output
+    assert result.exit_code != 0
+    assert "Metadata upload failed" in result.output
 
 
 @patch("slan_cuan.java.publish.PulpMavenClient")
@@ -800,6 +1994,7 @@ def test_publish_pulp_error_includes_response_body(
     artifact_dir = create_test_artifact_dir(tmp_path)
 
     mock_client = _make_ctx_mock()
+    _setup_client_mock(mock_client, artifact_dir)
     mock_client_cls.return_value = mock_client
     mock_client.upload_content.side_effect = PulpError(
         message="Task failed: conflict",
@@ -840,7 +2035,7 @@ def test_publish_insecure_mode(mock_client_cls: Mock, tmp_path: Path) -> None:
 
     mock_client = _make_ctx_mock()
     mock_client_cls.return_value = mock_client
-    _setup_client_mock(mock_client)
+    _setup_client_mock(mock_client, artifact_dir)
 
     runner = CliRunner()
     result = runner.invoke(
@@ -882,7 +2077,7 @@ def test_publish_ca_cert_propagates(
 
     mock_client = _make_ctx_mock()
     mock_client_cls.return_value = mock_client
-    _setup_client_mock(mock_client)
+    _setup_client_mock(mock_client, artifact_dir)
 
     runner = CliRunner()
     result = runner.invoke(
@@ -971,7 +2166,7 @@ def test_publish_skips_missing_files(
 
     mock_client = _make_ctx_mock()
     mock_client_cls.return_value = mock_client
-    _setup_client_mock(mock_client)
+    _setup_client_mock(mock_client, artifact_dir)
 
     runner = CliRunner()
     result = runner.invoke(
@@ -1010,7 +2205,7 @@ def test_publish_writes_tekton_results(
 
     mock_client = _make_ctx_mock()
     mock_client_cls.return_value = mock_client
-    _setup_client_mock(mock_client)
+    _setup_client_mock(mock_client, artifact_dir)
 
     runner = CliRunner()
     result = runner.invoke(
@@ -1039,15 +2234,24 @@ def test_publish_writes_tekton_results(
     # Verify Tekton result files were created
     uploaded_file = results_dir / "ARTIFACTS_UPLOADED"
     skipped_file = results_dir / "ARTIFACTS_SKIPPED"
+    identical_file = results_dir / "ARTIFACTS_IDENTICAL"
+    replaced_file = results_dir / "ARTIFACTS_REPLACED"
+    collision_skipped_file = results_dir / "ARTIFACTS_COLLISION_SKIPPED"
     outputs_file = results_dir / "PUBLISHED_ARTIFACT_OUTPUTS"
 
     assert uploaded_file.exists()
     assert skipped_file.exists()
+    assert identical_file.exists()
+    assert replaced_file.exists()
+    assert collision_skipped_file.exists()
     assert outputs_file.exists()
 
     # Verify content
     assert uploaded_file.read_text() == "6"
     assert skipped_file.read_text() == "0"
+    assert identical_file.read_text() == "0"
+    assert replaced_file.read_text() == "0"
+    assert collision_skipped_file.read_text() == "0"
 
     # Verify JSON format for artifact outputs
     outputs_data = json.loads(outputs_file.read_text())
@@ -1128,7 +2332,7 @@ def test_publish_env_var_auth_type(mock_client_cls: Mock, tmp_path: Path) -> Non
 
     mock_client = _make_ctx_mock()
     mock_client_cls.return_value = mock_client
-    _setup_client_mock(mock_client)
+    _setup_client_mock(mock_client, artifact_dir)
 
     runner = CliRunner()
     result = runner.invoke(
@@ -1212,7 +2416,7 @@ def test_publish_with_domain(mock_client_cls: Mock, tmp_path: Path) -> None:
 
     mock_client = _make_ctx_mock()
     mock_client_cls.return_value = mock_client
-    _setup_client_mock(mock_client)
+    _setup_client_mock(mock_client, artifact_dir)
 
     runner = CliRunner()
     result = runner.invoke(
@@ -1253,7 +2457,7 @@ def test_publish_default_task_timeout(
 
     mock_client = _make_ctx_mock()
     mock_client_cls.return_value = mock_client
-    _setup_client_mock(mock_client)
+    _setup_client_mock(mock_client, artifact_dir)
 
     runner = CliRunner()
     result = runner.invoke(
@@ -1289,7 +2493,7 @@ def test_publish_with_custom_task_timeout(
 
     mock_client = _make_ctx_mock()
     mock_client_cls.return_value = mock_client
-    _setup_client_mock(mock_client)
+    _setup_client_mock(mock_client, artifact_dir)
 
     runner = CliRunner()
     result = runner.invoke(
@@ -1327,7 +2531,7 @@ def test_publish_with_task_timeout_envvar(
 
     mock_client = _make_ctx_mock()
     mock_client_cls.return_value = mock_client
-    _setup_client_mock(mock_client)
+    _setup_client_mock(mock_client, artifact_dir)
 
     runner = CliRunner()
     result = runner.invoke(
@@ -1364,7 +2568,7 @@ def test_publish_verbose_with_domain(
 
     mock_client = _make_ctx_mock()
     mock_client_cls.return_value = mock_client
-    _setup_client_mock(mock_client)
+    _setup_client_mock(mock_client, artifact_dir)
 
     runner = CliRunner()
     result = runner.invoke(
@@ -1449,7 +2653,7 @@ def test_publish_skips_missing_with_domain(
 
     mock_client = _make_ctx_mock()
     mock_client_cls.return_value = mock_client
-    _setup_client_mock(mock_client)
+    _setup_client_mock(mock_client, artifact_dir)
 
     runner = CliRunner()
     result = runner.invoke(
@@ -1671,7 +2875,7 @@ def test_publish_passes_labels_to_upload(
 
     mock_client = _make_ctx_mock()
     mock_client_cls.return_value = mock_client
-    _setup_client_mock(mock_client)
+    _setup_client_mock(mock_client, artifact_dir)
 
     runner = CliRunner()
     result = runner.invoke(
@@ -1741,7 +2945,8 @@ def test_publish_labels_with_none_digest(
 
     mock_client = _make_ctx_mock()
     mock_client_cls.return_value = mock_client
-    _setup_client_mock(mock_client)
+
+    _setup_client_mock(mock_client, tmp_path)
 
     runner = CliRunner()
     result = runner.invoke(
@@ -1781,7 +2986,7 @@ def test_publish_labels_in_publish_result(
 
     mock_client = _make_ctx_mock()
     mock_client_cls.return_value = mock_client
-    _setup_client_mock(mock_client)
+    _setup_client_mock(mock_client, artifact_dir)
 
     runner = CliRunner()
     result = runner.invoke(
@@ -1829,7 +3034,7 @@ def test_publish_shows_labels_in_output(
 
     mock_client = _make_ctx_mock()
     mock_client_cls.return_value = mock_client
-    _setup_client_mock(mock_client)
+    _setup_client_mock(mock_client, artifact_dir)
 
     runner = CliRunner()
     result = runner.invoke(
@@ -1867,7 +3072,7 @@ def test_publish_writes_pulp_labels_tekton_result(
 
     mock_client = _make_ctx_mock()
     mock_client_cls.return_value = mock_client
-    _setup_client_mock(mock_client)
+    _setup_client_mock(mock_client, artifact_dir)
 
     runner = CliRunner()
     result = runner.invoke(
@@ -1911,7 +3116,7 @@ def test_publish_env_var_pulp_domain(tmp_path: Path) -> None:
     with patch("slan_cuan.java.publish.PulpMavenClient") as mock_client_cls:
         mock_client = _make_ctx_mock()
         mock_client_cls.return_value = mock_client
-        _setup_client_mock(mock_client)
+        _setup_client_mock(mock_client, artifact_dir)
 
         result = runner.invoke(
             main,
@@ -1961,7 +3166,7 @@ def test_publish_upload_workers_env_var(
     artifact_dir = create_test_artifact_dir(tmp_path)
     mock_client = _make_ctx_mock()
     mock_client_cls.return_value = mock_client
-    _setup_client_mock(mock_client)
+    _setup_client_mock(mock_client, artifact_dir)
 
     runner = CliRunner()
     result = runner.invoke(
@@ -1995,7 +3200,7 @@ def test_publish_upload_workers_one_sequential(
     artifact_dir = create_test_artifact_dir(tmp_path)
     mock_client = _make_ctx_mock()
     mock_client_cls.return_value = mock_client
-    _setup_client_mock(mock_client)
+    _setup_client_mock(mock_client, artifact_dir)
 
     runner = CliRunner()
     result = runner.invoke(
@@ -2032,6 +3237,7 @@ def test_publish_concurrent_upload_collects_all_hrefs(
     """Verify all content_unit_hrefs collected regardless of order."""
     artifact_dir = create_test_artifact_dir(tmp_path, include_metadata=True)
     mock_client = _make_ctx_mock()
+    _setup_client_mock(mock_client, artifact_dir)
     mock_client_cls.return_value = mock_client
 
     # Return distinct hrefs for each upload
@@ -2098,6 +3304,7 @@ def test_publish_concurrent_upload_error_fails_fast(
     """When upload fails, command fails and modify_repository not called."""
     artifact_dir = create_test_artifact_dir(tmp_path)
     mock_client = _make_ctx_mock()
+    _setup_client_mock(mock_client, artifact_dir)
     mock_client_cls.return_value = mock_client
 
     mock_client.upload_content.side_effect = PulpError(
@@ -2189,7 +3396,7 @@ def test_publish_concurrent_skips_missing_before_pool(
 
     mock_client = _make_ctx_mock()
     mock_client_cls.return_value = mock_client
-    _setup_client_mock(mock_client)
+    _setup_client_mock(mock_client, artifact_dir)
 
     runner = CliRunner()
     result = runner.invoke(
@@ -2251,6 +3458,7 @@ def test_publish_modify_repository_error(
     artifact_dir = create_test_artifact_dir(tmp_path)
 
     mock_client = _make_ctx_mock()
+    _setup_client_mock(mock_client, artifact_dir)
     mock_client_cls.return_value = mock_client
     mock_client.upload_content.return_value = _CONTENT_UNIT
     mock_client.resolve_repository.return_value = _REPO_HREF
@@ -2452,7 +3660,7 @@ def test_publish_require_supply_chain_metadata_passes_with_sbom(
 
     mock_client = _make_ctx_mock()
     mock_client_cls.return_value = mock_client
-    _setup_client_mock(mock_client)
+    _setup_client_mock(mock_client, artifact_dir)
 
     mock_file_client = _make_ctx_mock()
     mock_file_client_cls.return_value = mock_file_client
@@ -2552,7 +3760,7 @@ def test_publish_uploads_security_metadata_to_file_repo(
 
     mock_maven = _make_ctx_mock()
     mock_maven_cls.return_value = mock_maven
-    _setup_client_mock(mock_maven)
+    _setup_client_mock(mock_maven, artifact_dir)
 
     mock_file = _make_ctx_mock()
     mock_file_cls.return_value = mock_file
@@ -2612,7 +3820,7 @@ def test_publish_fails_closed_when_file_distribution_is_pinned(
 
     mock_maven = _make_ctx_mock()
     mock_maven_cls.return_value = mock_maven
-    _setup_client_mock(mock_maven)
+    _setup_client_mock(mock_maven, artifact_dir)
 
     mock_file = _make_ctx_mock()
     mock_file_cls.return_value = mock_file
@@ -2661,7 +3869,7 @@ def test_publish_fails_closed_when_file_distribution_serves_other_repository(
 
     mock_maven = _make_ctx_mock()
     mock_maven_cls.return_value = mock_maven
-    _setup_client_mock(mock_maven)
+    _setup_client_mock(mock_maven, artifact_dir)
 
     mock_file = _make_ctx_mock()
     mock_file_cls.return_value = mock_file
@@ -2711,7 +3919,7 @@ def test_publish_fails_closed_when_file_repository_not_autopublish(
 
     mock_maven = _make_ctx_mock()
     mock_maven_cls.return_value = mock_maven
-    _setup_client_mock(mock_maven)
+    _setup_client_mock(mock_maven, artifact_dir)
 
     mock_file = _make_ctx_mock()
     mock_file_cls.return_value = mock_file
@@ -2759,7 +3967,7 @@ def test_publish_wraps_distribution_lookup_error(
 
     mock_maven = _make_ctx_mock()
     mock_maven_cls.return_value = mock_maven
-    _setup_client_mock(mock_maven)
+    _setup_client_mock(mock_maven, artifact_dir)
 
     mock_file = _make_ctx_mock()
     mock_file_cls.return_value = mock_file
@@ -2832,7 +4040,7 @@ def test_publish_uploads_vex_to_separate_repository(
 
     mock_maven = _make_ctx_mock()
     mock_maven_cls.return_value = mock_maven
-    _setup_client_mock(mock_maven)
+    _setup_client_mock(mock_maven, artifact_dir)
 
     mock_osv = _make_ctx_mock()
     mock_vex = _make_ctx_mock()
@@ -2911,7 +4119,7 @@ def test_publish_vex_conflict_stops_before_any_upload(
 
     mock_maven = _make_ctx_mock()
     mock_maven_cls.return_value = mock_maven
-    _setup_client_mock(mock_maven)
+    _setup_client_mock(mock_maven, artifact_dir)
     mock_osv = _make_ctx_mock()
     mock_vex = _make_ctx_mock()
     _setup_file_client(mock_osv)
@@ -2969,7 +4177,7 @@ def test_publish_skip_associate_still_publishes_osv_and_vex(
 
     mock_maven = _make_ctx_mock()
     mock_maven_cls.return_value = mock_maven
-    _setup_client_mock(mock_maven)
+    _setup_client_mock(mock_maven, artifact_dir)
 
     mock_osv = _make_ctx_mock()
     mock_vex = _make_ctx_mock()
@@ -3025,7 +4233,7 @@ def test_publish_requires_vex_repository_when_vex_exists(
     _add_vex_document(artifact_dir)
     mock_maven = _make_ctx_mock()
     mock_maven_cls.return_value = mock_maven
-    _setup_client_mock(mock_maven)
+    _setup_client_mock(mock_maven, artifact_dir)
 
     result = CliRunner().invoke(
         main,
@@ -3079,7 +4287,7 @@ def test_publish_embargoed_build_uploads_all_vex_to_predisclosure_repo(
 
     mock_maven = _make_ctx_mock()
     mock_maven_cls.return_value = mock_maven
-    _setup_client_mock(mock_maven)
+    _setup_client_mock(mock_maven, artifact_dir)
     mock_osv = _make_ctx_mock()
     mock_vex = _make_ctx_mock()
     _setup_file_client(mock_osv)
@@ -3168,7 +4376,7 @@ def test_publish_rejects_sbom_in_security_metadata(
     sec_dir = artifact_dir / "TEST-build-output" / "security_metadata"
     sbom_name = "org.example.artifact-1.0.0.bom.json"
     (sec_dir / sbom_name).write_text(json.dumps(sbom))
-    _setup_pulp_mocks(mock_maven_cls, mock_file_cls)
+    _setup_pulp_mocks(mock_maven_cls, mock_file_cls, artifact_dir)
 
     result = _run_publish_with_file_repo(artifact_dir, "test-file-repo")
 
@@ -3232,7 +4440,7 @@ def test_publish_skips_file_upload_when_no_security_metadata(
 
     mock_maven = _make_ctx_mock()
     mock_maven_cls.return_value = mock_maven
-    _setup_client_mock(mock_maven)
+    _setup_client_mock(mock_maven, artifact_dir)
 
     runner = CliRunner()
     result = runner.invoke(
@@ -3270,7 +4478,7 @@ def test_publish_requires_file_repo_when_security_metadata_exists(
 
     mock_maven = _make_ctx_mock()
     mock_maven_cls.return_value = mock_maven
-    _setup_client_mock(mock_maven)
+    _setup_client_mock(mock_maven, artifact_dir)
 
     runner = CliRunner()
     result = runner.invoke(
@@ -3308,7 +4516,7 @@ def test_publish_whitespace_file_repo_treated_as_absent(
 
     mock_maven = _make_ctx_mock()
     mock_maven_cls.return_value = mock_maven
-    _setup_client_mock(mock_maven)
+    _setup_client_mock(mock_maven, artifact_dir)
 
     runner = CliRunner()
     result = runner.invoke(
@@ -3384,7 +4592,7 @@ def test_publish_preflights_file_repo_before_maven_mutation(
     )
     mock_maven = _make_ctx_mock()
     mock_maven_cls.return_value = mock_maven
-    _setup_client_mock(mock_maven)
+    _setup_client_mock(mock_maven, artifact_dir)
     mock_maven.list_distributions.return_value = ()
     mock_file = _make_ctx_mock()
     mock_file_cls.return_value = mock_file
@@ -3437,7 +4645,7 @@ def test_publish_skips_file_repo_for_clean_gav_index_without_osv_files(
     artifact_dir = create_test_artifact_dir(tmp_path, gav_index_vulns=[])
     mock_maven = _make_ctx_mock()
     mock_maven_cls.return_value = mock_maven
-    _setup_client_mock(mock_maven)
+    _setup_client_mock(mock_maven, artifact_dir)
 
     result = CliRunner().invoke(
         main,
@@ -3476,7 +4684,7 @@ def test_publish_rejects_lw_vulns_to_non_predisclosure_repo(
     )
     mock_maven = _make_ctx_mock()
     mock_maven_cls.return_value = mock_maven
-    _setup_client_mock(mock_maven)
+    _setup_client_mock(mock_maven, artifact_dir)
     mock_maven.list_distributions.return_value = (_PUBLIC_DISTRIBUTION,)
     mock_file = _make_ctx_mock()
     mock_file_cls.return_value = mock_file
@@ -3534,7 +4742,7 @@ def test_publish_lw_build_without_osv_fails_before_upload(
     )
     mock_maven = _make_ctx_mock()
     mock_maven_cls.return_value = mock_maven
-    _setup_client_mock(mock_maven)
+    _setup_client_mock(mock_maven, artifact_dir)
 
     result = CliRunner().invoke(
         main,
@@ -3574,7 +4782,7 @@ def test_publish_allows_lw_vulns_to_predisclosure_repo(
     )
     mock_maven = _make_ctx_mock()
     mock_maven_cls.return_value = mock_maven
-    _setup_client_mock(mock_maven)
+    _setup_client_mock(mock_maven, artifact_dir)
     mock_maven.list_distributions.return_value = (_PREDISCLOSURE_DISTRIBUTION,)
     mock_file = _make_ctx_mock()
     mock_file_cls.return_value = mock_file
@@ -3618,7 +4826,7 @@ def test_publish_rejects_lw_vulns_when_repository_has_no_distribution(
     )
     mock_maven = _make_ctx_mock()
     mock_maven_cls.return_value = mock_maven
-    _setup_client_mock(mock_maven)
+    _setup_client_mock(mock_maven, artifact_dir)
     mock_maven.list_distributions.return_value = ()
     mock_file = _make_ctx_mock()
     mock_file_cls.return_value = mock_file
@@ -3664,7 +4872,7 @@ def test_publish_fails_closed_when_distribution_lookup_fails(
     )
     mock_maven = _make_ctx_mock()
     mock_maven_cls.return_value = mock_maven
-    _setup_client_mock(mock_maven)
+    _setup_client_mock(mock_maven, artifact_dir)
     mock_maven.list_distributions.side_effect = PulpError(
         "Maven distribution lookup failed",
         status_code=500,
@@ -3713,7 +4921,7 @@ def test_publish_rejects_predisclosure_distribution_for_foreign_repository(
     )
     mock_maven = _make_ctx_mock()
     mock_maven_cls.return_value = mock_maven
-    _setup_client_mock(mock_maven)
+    _setup_client_mock(mock_maven, artifact_dir)
     mock_maven.list_distributions.return_value = (
         _FOREIGN_PREDISCLOSURE_DISTRIBUTION,
     )
@@ -3758,7 +4966,7 @@ def test_publish_dry_run_validates_embargoed_predisclosure_route(
     )
     mock_maven = _make_ctx_mock()
     mock_maven_cls.return_value = mock_maven
-    _setup_client_mock(mock_maven)
+    _setup_client_mock(mock_maven, artifact_dir)
     mock_file = _make_ctx_mock()
     mock_file_cls.return_value = mock_file
     _setup_file_client(mock_file)
@@ -3808,7 +5016,7 @@ def test_publish_dry_run_rejects_embargoed_non_predisclosure_route(
     )
     mock_maven = _make_ctx_mock()
     mock_maven_cls.return_value = mock_maven
-    _setup_client_mock(mock_maven)
+    _setup_client_mock(mock_maven, artifact_dir)
     mock_maven.list_distributions.return_value = (_PUBLIC_DISTRIBUTION,)
 
     result = CliRunner().invoke(
@@ -4056,7 +5264,7 @@ def test_publish_with_custom_headers_cli(
 
     mock_client = _make_ctx_mock()
     mock_client_cls.return_value = mock_client
-    _setup_client_mock(mock_client)
+    _setup_client_mock(mock_client, artifact_dir)
 
     runner = CliRunner()
     result = runner.invoke(
@@ -4097,7 +5305,7 @@ def test_publish_with_custom_headers_envvar(
 
     mock_client = _make_ctx_mock()
     mock_client_cls.return_value = mock_client
-    _setup_client_mock(mock_client)
+    _setup_client_mock(mock_client, artifact_dir)
 
     runner = CliRunner()
     headers_json = json.dumps({"X-TASK-DIAGNOSTICS": "memray"})
@@ -4339,7 +5547,7 @@ def test_publish_embargoed_build_keeps_all_osv_records_in_predisclosure_repo(
             ("CVE-2025-48924", "pnc-build"),
         ],
     )
-    mock_file = _setup_pulp_mocks(mock_maven_cls, mock_file_cls)
+    mock_file = _setup_pulp_mocks(mock_maven_cls, mock_file_cls, artifact_dir)
 
     result = _run_publish_with_file_repo(
         artifact_dir,
@@ -4388,7 +5596,7 @@ def test_publish_embargoed_build_rejects_non_predisclosure_osv_repo(
     )
     mock_maven = _make_ctx_mock()
     mock_maven_cls.return_value = mock_maven
-    _setup_client_mock(mock_maven)
+    _setup_client_mock(mock_maven, artifact_dir)
     mock_file = _make_ctx_mock()
     mock_file_cls.return_value = mock_file
     _setup_file_client(mock_file)
@@ -4435,7 +5643,7 @@ def test_publish_embargoed_build_fails_closed_on_file_distribution_lookup_error(
     )
     mock_maven = _make_ctx_mock()
     mock_maven_cls.return_value = mock_maven
-    _setup_client_mock(mock_maven)
+    _setup_client_mock(mock_maven, artifact_dir)
     mock_file = _make_ctx_mock()
     mock_file_cls.return_value = mock_file
     _setup_file_client(mock_file)
@@ -4469,7 +5677,7 @@ def test_publish_unrecognized_repo_uploads_all(
     )
     mock_maven = _make_ctx_mock()
     mock_maven_cls.return_value = mock_maven
-    _setup_client_mock(mock_maven)
+    _setup_client_mock(mock_maven, artifact_dir)
     mock_file = _make_ctx_mock()
     mock_file_cls.return_value = mock_file
     _setup_file_client(mock_file)
@@ -4498,7 +5706,7 @@ def test_publish_all_records_skipped_no_upload(
     )
     mock_maven = _make_ctx_mock()
     mock_maven_cls.return_value = mock_maven
-    _setup_client_mock(mock_maven)
+    _setup_client_mock(mock_maven, artifact_dir)
     mock_file = _make_ctx_mock()
     mock_file_cls.return_value = mock_file
     _setup_file_client(mock_file)
@@ -4526,7 +5734,7 @@ def test_publish_writes_security_metadata_skipped_tekton_result(
     )
     mock_maven = _make_ctx_mock()
     mock_maven_cls.return_value = mock_maven
-    _setup_client_mock(mock_maven)
+    _setup_client_mock(mock_maven, artifact_dir)
     mock_file = _make_ctx_mock()
     mock_file_cls.return_value = mock_file
     _setup_file_client(mock_file)
@@ -4774,11 +5982,13 @@ _GITHUB_ENABLED_ARGS = (
 )
 
 
-def _setup_pulp_mocks(mock_maven_cls: Mock, mock_file_cls: Mock) -> Mock:
+def _setup_pulp_mocks(
+    mock_maven_cls: Mock, mock_file_cls: Mock, artifact_dir: Path | None = None
+) -> Mock:
     """Wire Maven and File client mocks; return the File client mock."""
     mock_maven = _make_ctx_mock()
     mock_maven_cls.return_value = mock_maven
-    _setup_client_mock(mock_maven)
+    _setup_client_mock(mock_maven, artifact_dir)
     mock_file = _make_ctx_mock()
     mock_file_cls.return_value = mock_file
     _setup_file_client(mock_file)
@@ -4800,7 +6010,7 @@ def test_publish_pushes_only_backport_osv_records_to_github(
         include_security_metadata=True,
         osv_records=[("CVE-2026-1111", "pnc-build")],
     )
-    mock_file = _setup_pulp_mocks(mock_maven_cls, mock_file_cls)
+    mock_file = _setup_pulp_mocks(mock_maven_cls, mock_file_cls, artifact_dir)
     mock_gh = Mock()
     mock_gh.publish.return_value = "abc123"
     mock_gh_cls.return_value = mock_gh
@@ -4839,7 +6049,7 @@ def test_publish_github_excludes_novel_records(
             ("CVE-2026-3333", "novel-pipeline"),
         ],
     )
-    _setup_pulp_mocks(mock_maven_cls, mock_file_cls)
+    _setup_pulp_mocks(mock_maven_cls, mock_file_cls, artifact_dir)
     mock_gh = Mock()
     mock_gh.publish.return_value = "abc123"
     mock_gh_cls.return_value = mock_gh
@@ -4875,7 +6085,7 @@ def test_publish_github_requires_backport_file_repository(
         include_security_metadata=True,
         osv_records=[("CVE-2026-3333", "pnc-build")],
     )
-    _setup_pulp_mocks(mock_maven_cls, mock_file_cls)
+    _setup_pulp_mocks(mock_maven_cls, mock_file_cls, artifact_dir)
 
     result = _run_publish_with_github(
         artifact_dir, file_repo, *_GITHUB_ENABLED_ARGS
@@ -4902,7 +6112,7 @@ def test_publish_github_fails_closed_on_unclassifiable_record(
     artifact_dir = create_test_artifact_dir(
         tmp_path, include_security_metadata=True
     )
-    _setup_pulp_mocks(mock_maven_cls, mock_file_cls)
+    _setup_pulp_mocks(mock_maven_cls, mock_file_cls, artifact_dir)
 
     result = _run_publish_with_github(
         artifact_dir, "osv-java-backport", *_GITHUB_ENABLED_ARGS
@@ -4928,7 +6138,7 @@ def test_publish_github_rejects_malformed_repo_before_pulp(
         include_security_metadata=True,
         osv_records=[("CVE-2026-4444", "pnc-build")],
     )
-    _setup_pulp_mocks(mock_maven_cls, mock_file_cls)
+    _setup_pulp_mocks(mock_maven_cls, mock_file_cls, artifact_dir)
 
     result = _run_publish_with_github(
         artifact_dir,
@@ -4959,7 +6169,7 @@ def test_publish_github_in_sync_is_distinguishable_from_unconfigured(
         include_security_metadata=True,
         osv_records=[("CVE-2026-5555", "pnc-build")],
     )
-    _setup_pulp_mocks(mock_maven_cls, mock_file_cls)
+    _setup_pulp_mocks(mock_maven_cls, mock_file_cls, artifact_dir)
     mock_gh = Mock()
     # Records already match the repo -> no commit.
     mock_gh.publish.return_value = None
@@ -4993,7 +6203,7 @@ def test_publish_skips_github_when_not_configured(
     artifact_dir = create_test_artifact_dir(
         tmp_path, include_security_metadata=True
     )
-    _setup_pulp_mocks(mock_maven_cls, mock_file_cls)
+    _setup_pulp_mocks(mock_maven_cls, mock_file_cls, artifact_dir)
 
     result = _run_publish_with_file_repo(artifact_dir, "test-file-repo")
 
@@ -5190,7 +6400,7 @@ def test_publish_github_refused_for_embargoed_build(
             ("LW-2026-0001", "novel-pipeline"),
         ],
     )
-    mock_file = _setup_pulp_mocks(mock_maven_cls, mock_file_cls)
+    mock_file = _setup_pulp_mocks(mock_maven_cls, mock_file_cls, artifact_dir)
     results_dir = tmp_path / "tekton-results"
     results_dir.mkdir()
 
@@ -5246,7 +6456,7 @@ def test_publish_embargoed_build_rejects_non_predisclosure_vex_repo(
     )
     # Only a CVE-only VEX: a content-only check would let it through.
     _add_vex_document(artifact_dir, "CVE-2025-48924")
-    _setup_pulp_mocks(mock_maven_cls, mock_file_cls)
+    _setup_pulp_mocks(mock_maven_cls, mock_file_cls, artifact_dir)
 
     result = CliRunner().invoke(
         main,
@@ -5386,7 +6596,7 @@ def test_publish_lw_content_without_lw_in_gav_index_is_embargoed(
         osv_records=[("CVE-2025-48924", "pnc-build")],
     )
     _add_vex_document(artifact_dir, "LW-2026-0087")
-    _setup_pulp_mocks(mock_maven_cls, mock_file_cls)
+    _setup_pulp_mocks(mock_maven_cls, mock_file_cls, artifact_dir)
 
     result = _run_publish_with_github(
         artifact_dir,
@@ -5468,7 +6678,7 @@ def test_publish_never_uploads_legacy_x_rhlw_records(
         osv_records=[("CVE-2026-1111", "pnc-build")],
     )
     legacy = _add_legacy_osv_record(artifact_dir, "CVE-2026-1111")
-    mock_file = _setup_pulp_mocks(mock_maven_cls, mock_file_cls)
+    mock_file = _setup_pulp_mocks(mock_maven_cls, mock_file_cls, artifact_dir)
     mock_gh = Mock()
     mock_gh.publish.return_value = "abc123"
     mock_gh_cls.return_value = mock_gh
@@ -5528,7 +6738,7 @@ def test_publish_lw_id_in_legacy_record_still_embargoes_the_build(
         osv_records=[("CVE-2026-1111", "pnc-build")],
     )
     _add_legacy_osv_record(artifact_dir, "LW-2026-0001")
-    _setup_pulp_mocks(mock_maven_cls, mock_file_cls)
+    _setup_pulp_mocks(mock_maven_cls, mock_file_cls, artifact_dir)
 
     result = _run_publish_with_github(
         artifact_dir, "osv-java-backport", *_GITHUB_ENABLED_ARGS

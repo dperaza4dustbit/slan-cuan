@@ -668,6 +668,16 @@ class PublishResult:
     security_metadata_skipped: int = 0
     vex_repository: str | None = None
     vex_uploaded: int = 0
+    #: Non-metadata artifacts skipped because identical content was
+    #: already in Pulp (distinct from artifacts_skipped, which counts
+    #: files missing on disk).
+    artifacts_identical: int = 0
+    #: Non-metadata artifacts whose existing Pulp content unit was
+    #: replaced (collision policy 'replace') before re-upload.
+    artifacts_replaced: int = 0
+    #: Non-metadata artifacts skipped because published content with
+    #: different bytes won under collision policy 'skip' (legacy).
+    artifacts_collision_skipped: int = 0
     github_osv_configured: bool = False
     github_osv_repo: str | None = None
     github_osv_commit: str | None = None
@@ -712,6 +722,9 @@ class PublishResult:
         security_metadata_skipped = data.get("security_metadata_skipped", 0)
         vex_repository = data.get("vex_repository")
         vex_uploaded = data.get("vex_uploaded", 0)
+        artifacts_identical = data.get("artifacts_identical", 0)
+        artifacts_replaced = data.get("artifacts_replaced", 0)
+        artifacts_collision_skipped = data.get("artifacts_collision_skipped", 0)
         github_osv_configured = data.get("github_osv_configured", False)
         github_osv_repo = data.get("github_osv_repo")
         github_osv_commit = data.get("github_osv_commit")
@@ -732,6 +745,9 @@ class PublishResult:
             security_metadata_skipped=security_metadata_skipped,
             vex_repository=vex_repository,
             vex_uploaded=vex_uploaded,
+            artifacts_identical=artifacts_identical,
+            artifacts_replaced=artifacts_replaced,
+            artifacts_collision_skipped=artifacts_collision_skipped,
             github_osv_configured=github_osv_configured,
             github_osv_repo=github_osv_repo,
             github_osv_commit=github_osv_commit,

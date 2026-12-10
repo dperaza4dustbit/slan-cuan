@@ -171,20 +171,12 @@ def _replace_existing_content(
 ) -> None:
     """Remove mismatched content, destroy its version history, orphan-clean.
 
-    Port of npm-pulp-upload's ``replace_existing_package``: the explicit
-    remove-via-modify step creates a new repository version with
-    content_href excluded (but everything else preserved); only then can
-    the old versions still referencing content_href be safely destroyed and
-    the artifact orphan-cleaned.
+    Port of npm-pulp-upload's ``replace_existing_package``, delegating
+    to the shared :meth:`PulpClientBase.replace_content_units` (which
+    also re-lists versions after each destroy round and verifies the
+    unit is really gone before the caller re-uploads).
     """
-    client.modify_repository(
-        repo_href, [], remove_content_unit_hrefs=[content_href]
-    )
-    for version_href in client.list_repository_versions_holding(
-        repo_href, content_href
-    ):
-        client.destroy_repository_version(version_href)
-    client.orphan_cleanup([content_href])
+    client.replace_content_units(repo_href, [content_href])
 
 
 def _upload_sidecar_best_effort(
