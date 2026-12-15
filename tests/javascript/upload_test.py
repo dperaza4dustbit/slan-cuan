@@ -584,6 +584,43 @@ class TestUploadCommand:
         assert sbom_kwargs["version"] == "1.0.0"
         assert sbom_kwargs["repository_url"] == "https://npm.registry.redhat.com"
 
+    def test_upload_skips_cyclonedx_for_lightwell_platform_package(
+        self, runner: CliRunner, tmp_path: Path, mocks: SimpleNamespace
+    ) -> None:
+        """``@lightwell/*`` platform tarballs upload without CycloneDX."""
+        files_dir = tmp_path / "files"
+        tgz = _touch_tgz(files_dir, "esbuild-linux-x64-0.28.1.tgz")
+        (files_dir / "esbuild-linux-x64-0.28.1.tgz.att").write_text("{}")
+        mocks.read_metadata.return_value = (
+            "@lightwell/esbuild-linux-x64",
+            "0.28.1",
+        )
+        mocks.client.upload_content.return_value = NpmContentUnit(
+            pulp_href="/href/plat/",
+            name="@lightwell/esbuild-linux-x64",
+            version="0.28.1",
+        )
+
+        result = runner.invoke(
+            main,
+            [
+                *_BASE_ARGS,
+                "--files-dir",
+                str(files_dir),
+                "--attestation-image-prefix",
+                "quay.io/foo/attestations",
+                "--sbom-repository-url",
+                "https://npm.registry.redhat.com",
+            ],
+        )
+
+        assert result.exit_code == 0, result.output
+        assert "Failed (0)" in result.output
+        assert "Skipping CycloneDX SBOM for platform package" in result.output
+        mocks.publish_attestation.assert_called_once()
+        assert mocks.publish_attestation.call_args.args[1] == tgz
+        mocks.publish_sbom.assert_not_called()
+
     def test_upload_stray_att_without_prefix_does_not_publish_or_fail(
         self, runner: CliRunner, tmp_path: Path, mocks: SimpleNamespace
     ) -> None:

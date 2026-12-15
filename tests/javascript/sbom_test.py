@@ -17,6 +17,7 @@ from slan_cuan.javascript.sbom import (
     expected_purl_base,
     find_matching_sbom,
     image_for_tarball,
+    is_lightwell_platform_package,
     normalize_digest,
     normalize_repository_url,
     publish_sbom,
@@ -33,6 +34,57 @@ _HEX = "ab" * 32
 _DIGEST = f"sha256:{_HEX}"
 _IMAGE = f"quay.io/light-factory/pkg@{_DIGEST}"
 _REPO_URL = "https://npm.registry.redhat.com"
+
+
+class TestIsLightwellPlatformPackage:
+    """Factory platform packages are SPDX-only (no CycloneDX subject)."""
+
+    def test_platform_scoped_name(self) -> None:
+        """``@lightwell/<name>-linux-x64`` is a platform optional package."""
+        assert is_lightwell_platform_package("@lightwell/esbuild-linux-x64")
+
+    def test_main_package_not_platform(self) -> None:
+        """Community / main product names still require CycloneDX."""
+        assert not is_lightwell_platform_package("esbuild")
+        assert not is_lightwell_platform_package("@babel/core")
+
+
+class TestPublishSbomSkipsPlatformPackages:
+    """Upload path must not require CycloneDX for ``@lightwell/*`` tarballs."""
+
+    def test_publish_sbom_if_configured_skips_platform(
+        self, tmp_path: Path
+    ) -> None:
+        """Platform packages skip publish_sbom entirely."""
+        from slan_cuan.javascript.upload import _publish_sbom_if_configured
+
+        tgz = tmp_path / "@lightwell/esbuild-linux-x64-0.28.1.tgz"
+        tgz.parent.mkdir(parents=True, exist_ok=True)
+        tgz.write_bytes(b"x")
+        client = MagicMock()
+
+        with patch("slan_cuan.javascript.upload.publish_sbom") as mock_publish:
+            ok = _publish_sbom_if_configured(
+                client,
+                tgz,
+                "/href/plat/",
+                "@lightwell/esbuild-linux-x64",
+                "0.28.1",
+                sbom_prefix="quay.io/foo/attestations",
+                images_txt=tmp_path / "images.txt",
+                sbom_cache_dir=tmp_path / "cache",
+                sbom_repository_url="https://npm.registry.redhat.com",
+                cosign_key_path=None,
+                cosign_secret_dir=tmp_path,
+                build_type="bt",
+                builder_id="bid",
+                release_time=None,
+                registry_auth_file=None,
+                verbose=False,
+            )
+
+        assert ok is True
+        mock_publish.assert_not_called()
 
 
 def _cdx_doc(

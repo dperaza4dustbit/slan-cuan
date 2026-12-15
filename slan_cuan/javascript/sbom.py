@@ -4,6 +4,10 @@ Direct port of ``scripts/npm/npm-sbom-publish``: discover a CycloneDX
 referrer on the snapshot image, match it by identity (and optional
 ``repository_url``), sign with cosign (DSSE), push CDX + attestation to
 the compliance Quay prefix, and label the Pulp content unit.
+
+Main product packages require a matching CycloneDX referrer (fail closed).
+Lightwell platform packages (``@lightwell/*``) are SPDX-only in the
+factory and skip CycloneDX publish.
 """
 
 from __future__ import annotations
@@ -42,7 +46,24 @@ DEFAULT_SBOM_ATTESTATION_ARTIFACT_TYPE = DEFAULT_ATTESTATION_ARTIFACT_TYPE
 #: Reject oversized pulled SBOM blobs (16 MiB).
 MAX_SBOM_BYTES = 16 * 1024 * 1024
 
+#: Lightwell Tier B/C platform packages (``@lightwell/<name>-linux-x64``).
+#: npm-builder emits CycloneDX for the main product only; platform siblings
+#: stay SPDX-only (no community ancestor / OSV subject). Upload must not
+#: require a CycloneDX referrer for these names.
+_LIGHTWELL_PLATFORM_SCOPE = "@lightwell/"
+
 _DIGEST_DIR_RE = re.compile(r"^sha256_[0-9a-fA-F]{64}$")
+
+
+def is_lightwell_platform_package(name: str) -> bool:
+    """Return True for Lightwell platform optional packages (no CycloneDX).
+
+    Matches the factory convention used by ``generate-npm-cdx``: CDX subjects
+    are main packages only (``manifest.name``); ``@lightwell/*`` platform
+    tarballs ship SPDX for artifact identity and are not CDX subjects.
+    """
+    return name.startswith(_LIGHTWELL_PLATFORM_SCOPE)
+
 
 _LABEL_OCI_REGISTRY_BASE = "lw.oci_registry_base"
 _LABEL_SBOM_OCI_DIGEST = "lw.sbom_oci_digest"
