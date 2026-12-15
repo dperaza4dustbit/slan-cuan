@@ -24,7 +24,11 @@ from slan_cuan.javascript.closure_model import (
 )
 from slan_cuan.javascript.metadata import read_package_metadata
 from slan_cuan.javascript.pulp_labels import expand_for_write, get_label
-from slan_cuan.javascript.sbom import publish_sbom, snapshot_auth_file
+from slan_cuan.javascript.sbom import (
+    is_lightwell_platform_package,
+    publish_sbom,
+    snapshot_auth_file,
+)
 from slan_cuan.models import GlobalContext
 from slan_cuan.oci import OrasError
 from slan_cuan.pulp import FILE_REPO_API_PATH_TEMPLATE, PulpConfig, PulpError
@@ -324,9 +328,17 @@ def _publish_sbom_if_configured(
 
     Port of npm-pulp-upload's ``publish_sbom_if_present``: with no prefix
     this is a no-op. With a prefix, a matching CycloneDX referrer and
-    ``sbom_repository_url`` are required (fail closed).
+    ``sbom_repository_url`` are required (fail closed) for main packages.
+    Lightwell platform packages (``@lightwell/*``) are SPDX-only in the
+    factory and skip CycloneDX discover/publish.
     """
     if not sbom_prefix:
+        return True
+    if is_lightwell_platform_package(name):
+        click.echo(
+            f"Skipping CycloneDX SBOM for platform package {name}@{version} "
+            "(factory emits CDX for the main product only)"
+        )
         return True
     if not sbom_repository_url:
         click.echo(
@@ -572,10 +584,13 @@ def _print_dry_run(
                 f"Would sign {tgz_path} and publish its attestation under "
                 f"{attestation_prefix}"
             )
+            # Dry-run does not open tarballs (no metadata I/O). Platform
+            # @lightwell/* skips are applied on the real upload path only.
             repo = sbom_repository_url or "<missing --sbom-repository-url>"
             click.echo(
                 f"Would discover, sign, and publish CycloneDX SBOM under "
-                f"{attestation_prefix} (SBOM required; "
+                f"{attestation_prefix} (SBOM required for main packages; "
+                f"@lightwell/* platform packages skipped; "
                 f"repository_url={repo})"
             )
     if allow_content_replace:
